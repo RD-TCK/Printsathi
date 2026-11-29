@@ -23,7 +23,6 @@ import {
   MeshBasicMaterial,
   MeshStandardMaterial,
   Object3D,
-  PCFShadowMap,
   PerspectiveCamera,
   PlaneGeometry,
   Points,
@@ -387,6 +386,8 @@ function buildCurledPaperGeometry(width: number, height: number, curl: number): 
   return geo;
 }
 
+const _screenTmp = new Vector3();
+
 function screenToWorld(
   px: number,
   py: number,
@@ -394,13 +395,13 @@ function screenToWorld(
   vpHeight: number,
   camera: PerspectiveCamera,
   targetZ = 0,
+  out = new Vector3(),
 ): Vector3 {
   const ndcX = (px / Math.max(vpWidth, 1)) * 2 - 1;
   const ndcY = -(py / Math.max(vpHeight, 1)) * 2 + 1;
-  const vec = new Vector3(ndcX, ndcY, 0.5).unproject(camera);
-  const dir = vec.sub(camera.position).normalize();
-  const distance = (targetZ - camera.position.z) / dir.z;
-  return camera.position.clone().add(dir.multiplyScalar(distance));
+  _screenTmp.set(ndcX, ndcY, 0.5).unproject(camera).sub(camera.position).normalize();
+  const distance = (targetZ - camera.position.z) / _screenTmp.z;
+  return out.copy(camera.position).addScaledVector(_screenTmp, distance);
 }
 
 function buildRealStudioPrinter(
@@ -824,17 +825,6 @@ export function PrintPhysicsCanvas({
       return t;
     };
 
-    let renderer: WebGLRenderer | null = null;
-    try {
-      renderer = new WebGLRenderer({
-        antialias: true,
-        alpha: true,
-        powerPreference: "high-performance",
-      });
-    } catch {
-      return;
-    }
-
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
     const netConn = typeof navigator !== "undefined"
       ? (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
@@ -846,11 +836,22 @@ export function PrintPhysicsCanvas({
       isSlowNet ||
       window.innerWidth < 640 ||
       (typeof navigator !== "undefined" && (navigator.hardwareConcurrency || 4) <= 4);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isConstrainedDevice ? 1.15 : 1.5));
+
+    let renderer: WebGLRenderer | null = null;
+    try {
+      renderer = new WebGLRenderer({
+        antialias: !isConstrainedDevice,
+        alpha: true,
+        powerPreference: "high-performance",
+      });
+    } catch {
+      return;
+    }
+
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isConstrainedDevice ? 1.0 : 1.25));
     renderer.toneMapping = ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.86;
-    renderer.shadowMap.enabled = !isConstrainedDevice;
-    renderer.shadowMap.type = PCFShadowMap;
+    renderer.shadowMap.enabled = false;
     renderer.domElement.style.width = "100%";
     renderer.domElement.style.height = "100%";
     renderer.domElement.style.display = "block";
@@ -871,18 +872,8 @@ export function PrintPhysicsCanvas({
     scene.add(new HemisphereLight(0xe2e8f0, 0x0f172a, 0.42));
     const keyLight = new DirectionalLight(0xfffcf5, 1.45);
     keyLight.position.set(5, 9, 8);
-    keyLight.castShadow = !isConstrainedDevice;
-    keyLight.shadow.mapSize.set(512, 512);
-    keyLight.shadow.camera.near = 1;
-    keyLight.shadow.camera.far = 24;
-    keyLight.shadow.camera.left = -3.6;
-    keyLight.shadow.camera.right = 3.6;
-    keyLight.shadow.camera.top = 3.6;
-    keyLight.shadow.camera.bottom = -3.6;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.025;
+    keyLight.castShadow = false;
     scene.add(keyLight);
-    scene.add(keyLight.target);
 
     const rimLight = new DirectionalLight(0x10b981, 0.55);
     rimLight.position.set(-7, 2.5, -5);
@@ -974,21 +965,23 @@ export function PrintPhysicsCanvas({
       return { mesh, offset };
     });
 
+    let vpW = window.innerWidth;
+    let vpH = window.innerHeight;
     let mouseNdcX = 0;
     let mouseNdcY = 0;
     const onPointerMove = (e: PointerEvent) => {
-      mouseNdcX = (e.clientX / Math.max(window.innerWidth, 1) - 0.5) * 2;
-      mouseNdcY = (e.clientY / Math.max(window.innerHeight, 1) - 0.5) * 2;
+      mouseNdcX = (e.clientX / Math.max(vpW, 1) - 0.5) * 2;
+      mouseNdcY = (e.clientY / Math.max(vpH, 1) - 0.5) * 2;
     };
     window.addEventListener("pointermove", onPointerMove, { passive: true });
 
     const onResize = () => {
       if (!renderer) return;
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      camera.aspect = w / Math.max(h, 1);
+      vpW = window.innerWidth;
+      vpH = window.innerHeight;
+      camera.aspect = vpW / Math.max(vpH, 1);
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h, false);
+      renderer.setSize(vpW, vpH, false);
     };
     window.addEventListener("resize", onResize);
 
@@ -1086,6 +1079,12 @@ export function PrintPhysicsCanvas({
     const printerTopWorld = new Vector3();
     const printerSlotWorld = new Vector3();
     const mouthDir = new Vector3();
+    const centerWorld = new Vector3();
+    const rightEdgeWorld = new Vector3();
+    const qrWorld = new Vector3();
+    const qrEdge = new Vector3();
+    const upiWorld = new Vector3();
+    let wasCleared = false;
 
     const animate = (timestamp?: number) => {
       if (isDisposed || !renderer) return;
@@ -1095,20 +1094,19 @@ export function PrintPhysicsCanvas({
       timer.update(timestamp);
       const dt = Math.min(timer.getDelta(), 0.05);
       const elapsed = timer.getElapsed();
-      const vpW = window.innerWidth;
-      const vpH = window.innerHeight;
       const a = anchorsRef.current;
 
       printerObj.group.visible = a.printerVisible;
       if (a.printerVisible) {
-        const centerWorld = screenToWorld(a.printerX, a.printerY, vpW, vpH, camera, 0);
-        const rightEdgeWorld = screenToWorld(
+        screenToWorld(a.printerX, a.printerY, vpW, vpH, camera, 0, centerWorld);
+        screenToWorld(
           a.printerX + Math.max(a.printerWidthPx, 160) * 0.5,
           a.printerY,
           vpW,
           vpH,
           camera,
           0,
+          rightEdgeWorld,
         );
         const worldHalfW = Math.max(0.45, Math.abs(rightEdgeWorld.x - centerWorld.x));
         const unitScale = (worldHalfW * 2) / 3.45;
@@ -1126,8 +1124,6 @@ export function PrintPhysicsCanvas({
         );
 
         keyLight.position.set(centerWorld.x + 4.5, centerWorld.y + 8.5, 7.5);
-        keyLight.target.position.set(centerWorld.x, centerWorld.y, 0);
-        keyLight.target.updateMatrixWorld();
 
         if (!reducedMotion) {
           const isStoppedDone = !a.heroBeamActive && a.stepIndex === 3 && printerFinished;
@@ -1150,8 +1146,8 @@ export function PrintPhysicsCanvas({
         const qp = ensureQrProp();
         qp.qrGroup.visible = a.qrVisible;
         if (a.qrVisible) {
-          const qrWorld = screenToWorld(a.qrX, a.qrY, vpW, vpH, camera, 0.3);
-          const qrEdge = screenToWorld(a.qrX + Math.max(a.qrScalePx, 90) * 0.5, a.qrY, vpW, vpH, camera, 0.3);
+          screenToWorld(a.qrX, a.qrY, vpW, vpH, camera, 0.3, qrWorld);
+          screenToWorld(a.qrX + Math.max(a.qrScalePx, 90) * 0.5, a.qrY, vpW, vpH, camera, 0.3, qrEdge);
           const qrScale = Math.max(0.45, Math.abs(qrEdge.x - qrWorld.x) * 1.45);
           qp.qrGroup.position.set(qrWorld.x, qrWorld.y + Math.sin(elapsed * 1.8) * 0.05, 0.3);
           qp.qrGroup.scale.setScalar(qrScale);
@@ -1165,7 +1161,7 @@ export function PrintPhysicsCanvas({
         const up = ensureUpiProp();
         up.upiGroup.visible = a.upiVisible;
         if (a.upiVisible) {
-          const upiWorld = screenToWorld(a.upiX, a.upiY, vpW, vpH, camera, -1.2);
+          screenToWorld(a.upiX, a.upiY, vpW, vpH, camera, -1.2, upiWorld);
           up.upiGroup.position.set(upiWorld.x, upiWorld.y + Math.sin(elapsed * 2.1) * 0.05, -1.2);
           up.upiGroup.scale.setScalar(vpW < 640 ? 1.35 : 1.65);
           up.upiGroup.rotation.y = Math.sin(elapsed * 1.15) * 0.35 + mouseNdcX * 0.12;
@@ -1182,7 +1178,7 @@ export function PrintPhysicsCanvas({
       if (showBeam) {
         const sx = useHeroBeam ? a.heroPhoneX : a.howPhoneX;
         const sy = useHeroBeam ? a.heroPhoneY : a.howPhoneY;
-        p0.copy(screenToWorld(sx, sy, vpW, vpH, camera, 0.4));
+        screenToWorld(sx, sy, vpW, vpH, camera, 0.4, p0);
         p1.copy(printerTopWorld);
         const isVerticalHow = useHowBeam && vpW < 1024;
         if (isVerticalHow) {
@@ -1308,9 +1304,11 @@ export function PrintPhysicsCanvas({
       }
 
       if (a.printerVisible || a.qrVisible || a.upiVisible || showBeam || anyActive) {
+        wasCleared = false;
         renderer.render(scene, camera);
-      } else {
+      } else if (!wasCleared) {
         renderer.clear();
+        wasCleared = true;
       }
 
       if (!readyNotified) {

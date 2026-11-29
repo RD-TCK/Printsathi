@@ -104,6 +104,8 @@ export function LandingScrollStage() {
     stepIndex: 0,
   });
 
+  const reMeasureRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     let mouseX = 0;
     let lastScrollY = window.scrollY;
@@ -113,8 +115,133 @@ export function LandingScrollStage() {
     const startMs = performance.now();
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
 
+    const layout = {
+      ready: false,
+      vpW: window.innerWidth,
+      vpH: window.innerHeight,
+      stickyTop: window.innerWidth >= 640 ? 80 : 64,
+      heroBottom: 800,
+      heroDockLeft: 0,
+      heroDockDocTop: 0,
+      heroDockW: 200,
+      heroDockH: 150,
+      heroPhoneLeft: 0,
+      heroPhoneDocTop: 0,
+      heroPhoneW: 1,
+      heroPhoneH: 1,
+      hasHeroPhone: false,
+      howStageDocTop: 900,
+      howStageHeight: 1600,
+      howStageBottom: 2500,
+      stickyH: 600,
+      howDockLeft: 0,
+      howDockRelTop: 0,
+      howDockW: 200,
+      howDockH: 150,
+      howQrLeft: 0,
+      howQrRelTop: 0,
+      howQrW: 0,
+      howQrH: 0,
+      hasQr: false,
+      howUpiLeft: 0,
+      howUpiRelTop: 0,
+      howUpiW: 0,
+      howUpiH: 0,
+      hasUpi: false,
+      howPhoneLeft: 0,
+      howPhoneRelTop: 0,
+      howPhoneW: 1,
+      howPhoneH: 1,
+      hasHowPhone: false,
+    };
+
+    const measureLayout = () => {
+      const heroAnchor = heroPrinterDockRef.current;
+      const howAnchor = howPrinterDockRef.current;
+      const stickyBox = stickyBoxRef.current;
+      const howStage = howStageRef.current;
+      if (!heroAnchor || !howAnchor || !stickyBox || !howStage) return;
+
+      const sy = window.scrollY;
+      const vpW = window.innerWidth;
+      const vpH = window.innerHeight;
+      const hRect = heroAnchor.getBoundingClientRect();
+      const tRect = howAnchor.getBoundingClientRect();
+      const hsRect = howStage.getBoundingClientRect();
+      const stRect = stickyBox.getBoundingClientRect();
+      const heroSecRect = heroSectionRef.current?.getBoundingClientRect();
+      const qrRect = howQrDockRef.current?.getBoundingClientRect();
+      const upiRect = howUpiDockRef.current?.getBoundingClientRect();
+      const hpRect = heroPhoneDotRef.current?.getBoundingClientRect();
+      const sPhoneRect = howPhoneDotRef.current?.getBoundingClientRect();
+
+      layout.vpW = vpW;
+      layout.vpH = vpH;
+      layout.stickyTop = vpW >= 640 ? 80 : 64;
+      layout.heroBottom = heroSecRect ? heroSecRect.bottom + sy : hRect.bottom + sy;
+
+      layout.heroDockLeft = hRect.left;
+      layout.heroDockDocTop = hRect.top + sy;
+      layout.heroDockW = hRect.width;
+      layout.heroDockH = hRect.height;
+
+      if (hpRect) {
+        layout.hasHeroPhone = true;
+        layout.heroPhoneLeft = hpRect.left;
+        layout.heroPhoneDocTop = hpRect.top + sy;
+        layout.heroPhoneW = hpRect.width;
+        layout.heroPhoneH = hpRect.height;
+      }
+
+      layout.howStageDocTop = hsRect.top + sy;
+      layout.howStageHeight = hsRect.height;
+      layout.howStageBottom = hsRect.bottom + sy;
+      layout.stickyH = stRect.height || Math.round(vpH * 0.72);
+
+      layout.howDockLeft = tRect.left;
+      layout.howDockRelTop = tRect.top - stRect.top;
+      layout.howDockW = tRect.width;
+      layout.howDockH = tRect.height;
+
+      if (qrRect) {
+        layout.hasQr = true;
+        layout.howQrLeft = qrRect.left;
+        layout.howQrRelTop = qrRect.top - stRect.top;
+        layout.howQrW = qrRect.width;
+        layout.howQrH = qrRect.height;
+      }
+      if (upiRect) {
+        layout.hasUpi = true;
+        layout.howUpiLeft = upiRect.left;
+        layout.howUpiRelTop = upiRect.top - stRect.top;
+        layout.howUpiW = upiRect.width;
+        layout.howUpiH = upiRect.height;
+      }
+      if (sPhoneRect) {
+        layout.hasHowPhone = true;
+        layout.howPhoneLeft = sPhoneRect.left;
+        layout.howPhoneRelTop = sPhoneRect.top - stRect.top;
+        layout.howPhoneW = sPhoneRect.width;
+        layout.howPhoneH = sPhoneRect.height;
+      }
+      layout.ready = true;
+    };
+
+    reMeasureRef.current = measureLayout;
+    measureLayout();
+
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measureLayout) : null;
+    if (ro) {
+      if (heroSectionRef.current) ro.observe(heroSectionRef.current);
+      if (howStageRef.current) ro.observe(howStageRef.current);
+      if (stickyBoxRef.current) ro.observe(stickyBoxRef.current);
+    }
+    window.addEventListener("resize", measureLayout, { passive: true });
+    window.addEventListener("load", measureLayout, { passive: true });
+    void document.fonts?.ready?.then(measureLayout);
+
     const onPointerMove = (ev: PointerEvent) => {
-      mouseX = (ev.clientX / Math.max(window.innerWidth, 1) - 0.5) * 2;
+      mouseX = (ev.clientX / Math.max(layout.vpW, 1) - 0.5) * 2;
     };
     window.addEventListener("pointermove", onPointerMove, { passive: true });
 
@@ -130,6 +257,10 @@ export function LandingScrollStage() {
 
     const tick = (now: number) => {
       rafId = requestAnimationFrame(tick);
+      if (!layout.ready) {
+        measureLayout();
+        if (!layout.ready) return;
+      }
 
       const elapsed = (now - startMs) / 1000;
       const curScroll = window.scrollY;
@@ -137,37 +268,26 @@ export function LandingScrollStage() {
       lastScrollY = curScroll;
       smoothedVel = smoothedVel * 0.85 + rawVel * 0.15;
 
-      // Living breathing human characters in both Hero & How-It-Works!
-      applyBreathing(heroPersonBreathRef.current, elapsed, 0);
-      applyBreathing(howPersonBreathRef.current, elapsed, 1.1);
+      const heroVisible = layout.heroBottom - curScroll > 80;
+      const hsTop = layout.howStageDocTop - curScroll;
+      const hsBottom = layout.howStageBottom - curScroll;
+      const hsVisible = hsTop < layout.vpH * 0.85 && hsBottom > 120;
 
-      const heroAnchor = heroPrinterDockRef.current;
-      const howAnchor = howPrinterDockRef.current;
-      const qrAnchor = howQrDockRef.current;
-      const upiAnchor = howUpiDockRef.current;
-      const howStage = howStageRef.current;
-      const heroSec = heroSectionRef.current;
-      const heroPhone = heroPhoneDotRef.current;
-      const howPhone = howPhoneDotRef.current;
+      // Living breathing human characters only while their section is in view
+      if (heroVisible) {
+        applyBreathing(heroPersonBreathRef.current, elapsed, 0);
+      }
+      if (hsVisible) {
+        applyBreathing(howPersonBreathRef.current, elapsed, 1.1);
+      }
 
-      if (!heroAnchor || !howAnchor) return;
-
-      const hRect = heroAnchor.getBoundingClientRect();
-      const tRect = howAnchor.getBoundingClientRect();
-
-      const howAbsTop = howStage ? howStage.getBoundingClientRect().top + curScroll : tRect.top + curScroll;
-      const endScroll = Math.max(howAbsTop - 84, 1);
+      const endScroll = Math.max(layout.howStageDocTop - 84, 1);
       const rawTravel = Math.max(0, Math.min(1, curScroll / endScroll));
       const travelT = rawTravel * rawTravel * (3 - 2 * rawTravel);
 
-      let howProgress = 0;
-      if (howStage) {
-        const stickyTop = window.innerWidth >= 640 ? 80 : 64;
-        const stickyH = stickyBoxRef.current?.offsetHeight ?? Math.round(window.innerHeight * 0.72);
-        const hsRect = howStage.getBoundingClientRect();
-        const scrollable = Math.max(howStage.offsetHeight - stickyH, 1);
-        howProgress = Math.max(0, Math.min(1, (-hsRect.top + stickyTop) / scrollable));
-      }
+      const scrollable = Math.max(layout.howStageHeight - layout.stickyH, 1);
+      const howProgress = Math.max(0, Math.min(1, (-hsTop + layout.stickyTop) / scrollable));
+
       const nextStepIdx =
         howProgress >= 0.68
           ? 3
@@ -181,15 +301,23 @@ export function LandingScrollStage() {
         setActiveStep(nextStepIdx);
       }
 
+      const naturalStickyVpTop = hsTop;
+      const maxStickyVpTop = layout.howStageDocTop + layout.howStageHeight - layout.stickyH - curScroll;
+      const stickyVpTop = Math.min(maxStickyVpTop, Math.max(layout.stickyTop, naturalStickyVpTop));
+
+      const hTop = layout.heroDockDocTop - curScroll;
+      const tTop = stickyVpTop + layout.howDockRelTop;
+      const tBottom = tTop + layout.howDockH;
+
       // Lerp center coordinates smoothly from Hero Right -> How-It-Works Left
-      const hCx = hRect.left + hRect.width * 0.5;
-      const hCy = hRect.top + hRect.height * 0.5;
-      const tCx = tRect.left + tRect.width * 0.5;
-      const tCy = tRect.top + tRect.height * 0.5;
+      const hCx = layout.heroDockLeft + layout.heroDockW * 0.5;
+      const hCy = hTop + layout.heroDockH * 0.5;
+      const tCx = layout.howDockLeft + layout.howDockW * 0.5;
+      const tCy = tTop + layout.howDockH * 0.5;
 
       const printerX = hCx + (tCx - hCx) * travelT;
       const printerY = hCy + (tCy - hCy) * travelT;
-      const printerWidthPx = hRect.width + (tRect.width - hRect.width) * travelT;
+      const printerWidthPx = layout.heroDockW + (layout.howDockW - layout.heroDockW) * travelT;
 
       // Smooth continuous 3D rotation (360° + 60° turn) with zero sudden pop:
       const smoothTurn = travelT * (Math.PI * 2 + 1.05);
@@ -198,25 +326,14 @@ export function LandingScrollStage() {
       const printerBankZ = Math.sin(travelT * Math.PI) * 0.12;
       const printerScaleMult = 1 + Math.max(0, (howProgress - 0.7) / 0.3) * 0.04 * travelT;
 
-      const pastHowBottom = tRect.bottom < -40;
-      const printerVisible = !pastHowBottom && printerY > -180 && printerY < window.innerHeight + 180;
-
-      const heroVisible = heroSec ? heroSec.getBoundingClientRect().bottom > 80 : false;
-      const hsVisible = howStage
-        ? howStage.getBoundingClientRect().top < window.innerHeight * 0.85 &&
-          howStage.getBoundingClientRect().bottom > 120
-        : false;
-
-      const qrRect = qrAnchor ? qrAnchor.getBoundingClientRect() : null;
-      const upiRect = upiAnchor ? upiAnchor.getBoundingClientRect() : null;
-      const hpRect = heroPhone ? heroPhone.getBoundingClientRect() : null;
-      const sPhoneRect = howPhone ? howPhone.getBoundingClientRect() : null;
+      const pastHowBottom = tBottom < -40;
+      const printerVisible = !pastHowBottom && printerY > -180 && printerY < layout.vpH + 180;
 
       anchorsRef.current = {
-        heroPhoneX: hpRect ? hpRect.left + hpRect.width / 2 : 0,
-        heroPhoneY: hpRect ? hpRect.top + hpRect.height / 2 : 0,
-        howPhoneX: sPhoneRect ? sPhoneRect.left + sPhoneRect.width / 2 : 0,
-        howPhoneY: sPhoneRect ? sPhoneRect.top + sPhoneRect.height / 2 : 0,
+        heroPhoneX: layout.hasHeroPhone ? layout.heroPhoneLeft + layout.heroPhoneW * 0.5 : 0,
+        heroPhoneY: layout.hasHeroPhone ? (layout.heroPhoneDocTop - curScroll) + layout.heroPhoneH * 0.5 : 0,
+        howPhoneX: layout.hasHowPhone ? layout.howPhoneLeft + layout.howPhoneW * 0.5 : 0,
+        howPhoneY: layout.hasHowPhone ? stickyVpTop + layout.howPhoneRelTop + layout.howPhoneH * 0.5 : 0,
         printerX,
         printerY,
         printerWidthPx,
@@ -224,12 +341,12 @@ export function LandingScrollStage() {
         printerBankZ,
         printerScaleMult,
         printerVisible,
-        qrX: qrRect ? qrRect.left + qrRect.width / 2 : 0,
-        qrY: qrRect ? qrRect.top + qrRect.height / 2 : 0,
-        qrScalePx: qrRect ? qrRect.width : 120,
+        qrX: layout.hasQr ? layout.howQrLeft + layout.howQrW * 0.5 : 0,
+        qrY: layout.hasQr ? stickyVpTop + layout.howQrRelTop + layout.howQrH * 0.5 : 0,
+        qrScalePx: layout.hasQr ? layout.howQrW : 120,
         qrVisible: hsVisible && nextStepIdx === 0,
-        upiX: upiRect ? upiRect.left + upiRect.width / 2 : 0,
-        upiY: upiRect ? upiRect.top + upiRect.height / 2 : 0,
+        upiX: layout.hasUpi ? layout.howUpiLeft + layout.howUpiW * 0.5 : 0,
+        upiY: layout.hasUpi ? stickyVpTop + layout.howUpiRelTop + layout.howUpiH * 0.5 : 0,
         upiVisible: hsVisible && nextStepIdx === 2,
         heroBeamActive: heroVisible,
         howBeamActive: hsVisible && nextStepIdx === 1,
@@ -242,9 +359,24 @@ export function LandingScrollStage() {
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener("resize", measureLayout);
+      window.removeEventListener("load", measureLayout);
       window.removeEventListener("pointermove", onPointerMove);
+      reMeasureRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => reMeasureRef.current?.());
+    const settleId = window.setTimeout(() => reMeasureRef.current?.(), 340);
+    const fadeId = window.setTimeout(() => reMeasureRef.current?.(), 750);
+    return () => {
+      window.cancelAnimationFrame(id);
+      window.clearTimeout(settleId);
+      window.clearTimeout(fadeId);
+    };
+  }, [activeStep, personVisible]);
 
   const currentStep = SCROLL_STORY_STEPS[activeStep] ?? SCROLL_STORY_STEPS[0];
 
@@ -299,7 +431,7 @@ export function LandingScrollStage() {
                 href="/download"
                 className="group font-medium text-emerald-800 hover:text-emerald-950 dark:text-emerald-400 dark:hover:text-emerald-300 hover:underline inline-flex items-center gap-1 transition-all duration-200 hover:-translate-y-0.5"
               >
-                Download for Windows (v1.8.38)
+                Download for Windows (v1.8.39)
                 <Download className="size-3 text-emerald-800 dark:text-emerald-400 transition-transform duration-200 group-hover:translate-y-0.5" />
               </Link>
             </div>
@@ -324,7 +456,7 @@ export function LandingScrollStage() {
                 priority
                 fetchPriority="high"
                 sizes="(max-width: 640px) 124px, (max-width: 1024px) 255px, 335px"
-                className="w-full h-auto object-contain drop-shadow-[0_18px_32px_rgba(15,23,42,0.16)] dark:drop-shadow-[0_20px_36px_rgba(0,0,0,0.65)]"
+                className="w-full h-auto object-contain"
               />
               <div
                 ref={heroPhoneDotRef}
@@ -427,7 +559,7 @@ export function LandingScrollStage() {
                         maskImage: "linear-gradient(to bottom, black 78%, transparent 100%)",
                         WebkitMaskImage: "linear-gradient(to bottom, black 78%, transparent 100%)",
                       }}
-                      className="w-full h-auto object-contain drop-shadow-[0_16px_28px_rgba(15,23,42,0.16)] scale-x-[-1]"
+                      className="w-full h-auto object-contain scale-x-[-1]"
                     />
                     <div
                       ref={howPhoneDotRef}

@@ -48,12 +48,12 @@ export function SiteHeader({ heroSurface = false }: { heroSurface?: boolean }) {
       <header className="fixed top-0 inset-x-0 z-50 pointer-events-none flex flex-col items-center">
         <div
           className={cn(
-            "mx-auto w-full flex items-center justify-between pointer-events-auto select-none backdrop-blur-md border transition-[transform,max-width,height,padding,border-radius,background-color,border-color,box-shadow] duration-[550ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[transform,max-width]",
+            "mx-auto w-full flex items-center justify-between pointer-events-auto select-none border transition-[transform,max-width,border-radius,background-color,border-color,box-shadow] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[transform,max-width]",
             scrolled
-              ? "translate-y-3 sm:translate-y-4 max-w-[min(1120px,calc(100vw-24px))] h-14 px-4 sm:px-6 rounded-[28px] bg-white/92 border-slate-200/80 shadow-[0_12px_36px_rgba(15,26,18,0.1)] dark:bg-[#1a2232]/94 dark:border-white/[0.1] dark:shadow-[0_14px_38px_rgba(0,0,0,0.45)]"
+              ? "translate-y-3 sm:translate-y-4 max-w-[min(1120px,calc(100vw-24px))] h-14 px-4 sm:px-6 rounded-[28px] bg-white/96 border-slate-200/80 shadow-[0_12px_36px_rgba(15,26,18,0.1)] dark:bg-[#1a2232]/96 dark:border-white/[0.1] dark:shadow-[0_14px_38px_rgba(0,0,0,0.45)]"
               : heroSurface
-                ? "translate-y-0 max-w-[100vw] h-16 px-6 lg:px-10 xl:px-12 rounded-[0px] border-transparent bg-[#e8f6ee]/95 shadow-none dark:bg-[#17232e]/92"
-                : "translate-y-0 max-w-[100vw] h-16 px-6 lg:px-10 xl:px-12 rounded-[0px] border-transparent bg-[#fafaf8]/95 shadow-none dark:bg-[#121722]/92"
+                ? "translate-y-0 max-w-[100vw] h-16 px-6 lg:px-10 xl:px-12 rounded-[0px] border-transparent bg-[#e8f6ee]/96 shadow-none dark:bg-[#17232e]/96"
+                : "translate-y-0 max-w-[100vw] h-16 px-6 lg:px-10 xl:px-12 rounded-[0px] border-transparent bg-[#fafaf8]/96 shadow-none dark:bg-[#121722]/96"
           )}
         >
           {/* ━━━ Left: Brand / Logo ━━━ */}
