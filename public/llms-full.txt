@@ -64,7 +64,8 @@ Printiva replaces those steps with an automated pipeline:
 - **Annual Plan**: ₹7,499 / year — discounted annual subscription.
 
 ## 6. Official Pages & Resources
-- Homepage: https://printiva.co.in/
+- Homepage: https://www.printiva.co.in/
+- Print Automation Software: https://www.printiva.co.in/print-automation
 - Printing Software for Windows: https://printiva.co.in/printing-software
 - Xerox & Photocopy Shop Software: https://printiva.co.in/xerox-shop-software
 - Digital Printing Service: https://printiva.co.in/digital-printing-service

@@ -9,7 +9,6 @@ import {
   BufferGeometry,
   CanvasTexture,
   CircleGeometry,
-  Clock,
   CylinderGeometry,
   DataTexture,
   DirectionalLight,
@@ -34,6 +33,7 @@ import {
   Scene,
   Shape,
   Texture,
+  Timer,
   TorusGeometry,
   UnsignedByteType,
   Vector3,
@@ -335,6 +335,28 @@ function createRazorpayBadgeTexture(): CanvasTexture {
   return tex;
 }
 
+function createPrinterBrandDecalTexture(): CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.fillStyle = "#cbd5e1";
+    ctx.fillRect(0, 0, 512, 128);
+
+    ctx.font = "700 88px system-ui, -apple-system, sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#050505";
+    ctx.fillText("Printiva", 256, 66);
+  }
+  const tex = new CanvasTexture(canvas);
+  tex.colorSpace = SRGBColorSpace;
+  tex.anisotropy = 2;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function createShadowDiscTexture(): CanvasTexture {
   const canvas = document.createElement("canvas");
   canvas.width = 64;
@@ -386,6 +408,7 @@ function buildRealStudioPrinter(
   trackMat: <T extends Material>(m: T) => T,
   shadowTex: CanvasTexture,
   trayPageTex: CanvasTexture,
+  brandDecalTex: CanvasTexture,
 ) {
   const group = new Group();
 
@@ -479,20 +502,20 @@ function buildRealStudioPrinter(
     return mesh;
   };
 
-  // Reduced bevel subdivisions (2-3 segments) + BoxGeometry for micro trims cut vertex upload & setup by ~70%
-  const basePlinth = new Mesh(trackGeo(new RoundedBoxGeometry(2.68, 0.26, 2.1, 2, 0.08)), obsidianMat);
+  // Lightweight bevel subdivisions (1-2 segments) + BoxGeometry for trims keep GPU/CPU startup fast
+  const basePlinth = new Mesh(trackGeo(new RoundedBoxGeometry(2.68, 0.26, 2.1, 1, 0.08)), obsidianMat);
   basePlinth.position.y = -0.9;
   addHardwarePart(basePlinth);
 
-  const lowerSkirt = new Mesh(trackGeo(new RoundedBoxGeometry(2.7, 0.34, 2.08, 2, 0.09)), graphiteShellMat);
+  const lowerSkirt = new Mesh(trackGeo(new RoundedBoxGeometry(2.7, 0.34, 2.08, 1, 0.09)), graphiteShellMat);
   lowerSkirt.position.y = -0.66;
   addHardwarePart(lowerSkirt);
 
-  const innerCore = new Mesh(trackGeo(new RoundedBoxGeometry(2.58, 1.48, 2.0, 2, 0.14)), forestTrimMat);
+  const innerCore = new Mesh(trackGeo(new RoundedBoxGeometry(2.58, 1.48, 2.0, 1, 0.14)), forestTrimMat);
   innerCore.position.y = -0.08;
   addHardwarePart(innerCore);
 
-  const upperWrap = new Mesh(trackGeo(new RoundedBoxGeometry(2.74, 1.24, 2.12, 3, 0.22)), chassisSlateMat);
+  const upperWrap = new Mesh(trackGeo(new RoundedBoxGeometry(2.74, 1.24, 2.12, 2, 0.22)), chassisSlateMat);
   upperWrap.position.y = 0.09;
   addHardwarePart(upperWrap);
 
@@ -500,7 +523,7 @@ function buildRealStudioPrinter(
   leftPocket.position.set(-1.35, -0.18, 0);
   addHardwarePart(leftPocket, false, true);
 
-  const leftPanel = new Mesh(trackGeo(new RoundedBoxGeometry(0.11, 1.0, 1.72, 2, 0.05)), graphiteShellMat);
+  const leftPanel = new Mesh(trackGeo(new RoundedBoxGeometry(0.11, 1.0, 1.72, 1, 0.05)), graphiteShellMat);
   leftPanel.position.set(-1.37, -0.18, 0);
   addHardwarePart(leftPanel);
 
@@ -508,7 +531,7 @@ function buildRealStudioPrinter(
   rightPocket.position.set(1.35, -0.18, 0);
   addHardwarePart(rightPocket, false, true);
 
-  const rightPanel = new Mesh(trackGeo(new RoundedBoxGeometry(0.11, 1.0, 1.72, 2, 0.05)), chassisSlateMat);
+  const rightPanel = new Mesh(trackGeo(new RoundedBoxGeometry(0.11, 1.0, 1.72, 1, 0.05)), chassisSlateMat);
   rightPanel.position.set(1.37, -0.18, 0);
   addHardwarePart(rightPanel);
 
@@ -526,7 +549,7 @@ function buildRealStudioPrinter(
     group.add(vial);
   });
 
-  const slotCavity = new Mesh(trackGeo(new RoundedBoxGeometry(1.78, 0.38, 0.74, 2, 0.05)), obsidianMat);
+  const slotCavity = new Mesh(trackGeo(new RoundedBoxGeometry(1.78, 0.38, 0.74, 1, 0.05)), obsidianMat);
   slotCavity.position.set(0, -0.62, 0.86);
   addHardwarePart(slotCavity, false, true);
 
@@ -534,13 +557,25 @@ function buildRealStudioPrinter(
   slotVoid.position.set(0, -0.63, 1.11);
   group.add(slotVoid);
 
-  const frontOverhang = new Mesh(trackGeo(new RoundedBoxGeometry(2.44, 0.14, 0.22, 2, 0.04)), graphiteShellMat);
+  const frontOverhang = new Mesh(trackGeo(new RoundedBoxGeometry(2.44, 0.14, 0.22, 1, 0.04)), graphiteShellMat);
   frontOverhang.position.set(0, -0.42, 1.03);
   addHardwarePart(frontOverhang);
 
-  const frontFacePlate = new Mesh(trackGeo(new RoundedBoxGeometry(2.38, 0.8, 0.14, 2, 0.06)), chassisSlateMat);
+  const frontFacePlate = new Mesh(trackGeo(new RoundedBoxGeometry(2.38, 0.8, 0.14, 1, 0.06)), chassisSlateMat);
   frontFacePlate.position.set(0, 0.05, 1.06);
   addHardwarePart(frontFacePlate);
+
+  const brandDecalMat = trackMat(
+    new MeshStandardMaterial({
+      map: brandDecalTex,
+      roughness: 0.34,
+      metalness: 0.16,
+      envMapIntensity: 0.55,
+    }),
+  );
+  const brandDecal = new Mesh(trackGeo(new PlaneGeometry(1.48, 0.37)), brandDecalMat);
+  brandDecal.position.set(0, 0.05, 1.138);
+  group.add(brandDecal);
 
   const ledBezel = new Mesh(trackGeo(new BoxGeometry(2.14, 0.095, 0.09)), obsidianMat);
   ledBezel.position.set(0, 0.52, 1.06);
@@ -673,9 +708,12 @@ function buildUpiProp(
     new MeshStandardMaterial({
       color: 0x3395ff,
       emissive: 0x1d6fe8,
-      emissiveIntensity: 0.7,
-      roughness: 0.22,
-      metalness: 0.72,
+      emissiveIntensity: 0.25,
+      roughness: 0.35,
+      metalness: 0.45,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
     }),
   );
   const upiOuterRing = new Mesh(trackGeo(new TorusGeometry(0.68, 0.048, 12, 32)), rzpRingMat);
@@ -684,8 +722,11 @@ function buildUpiProp(
   const rzpBodyMat = trackMat(
     new MeshStandardMaterial({
       color: 0x072654,
-      roughness: 0.3,
-      metalness: 0.55,
+      roughness: 0.4,
+      metalness: 0.35,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
     }),
   );
   const rzpMedalBody = new Mesh(trackGeo(new CylinderGeometry(0.64, 0.64, 0.12, 32)), rzpBodyMat);
@@ -695,8 +736,11 @@ function buildUpiProp(
   const rzpFaceMat = trackMat(
     new MeshStandardMaterial({
       map: rzpTex,
-      roughness: 0.26,
-      metalness: 0.14,
+      roughness: 0.36,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
     }),
   );
   const rzpFrontFace = new Mesh(trackGeo(new CircleGeometry(0.62, 32)), rzpFaceMat);
@@ -727,9 +771,12 @@ function buildUpiProp(
       new MeshStandardMaterial({
         color: 0x60a5fa,
         emissive: 0x3395ff,
-        emissiveIntensity: 0.55,
-        roughness: 0.2,
-        metalness: 0.65,
+        emissiveIntensity: 0.25,
+        roughness: 0.3,
+        metalness: 0.4,
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
       }),
     ),
   );
@@ -743,9 +790,11 @@ function buildUpiProp(
 export function PrintPhysicsCanvas({
   anchorsRef,
   onReady,
+  visible = true,
 }: {
   anchorsRef: React.MutableRefObject<AnchorCoords>;
   onReady?: () => void;
+  visible?: boolean;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const onReadyRef = useRef(onReady);
@@ -787,12 +836,20 @@ export function PrintPhysicsCanvas({
     }
 
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+    const netConn = typeof navigator !== "undefined"
+      ? (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+      : undefined;
+    const isSlowNet = Boolean(
+      netConn?.saveData || netConn?.effectiveType === "2g" || netConn?.effectiveType === "slow-2g",
+    );
     const isConstrainedDevice =
-      window.innerWidth < 640 || (typeof navigator !== "undefined" && (navigator.hardwareConcurrency || 4) <= 4);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isConstrainedDevice ? 1.25 : 1.5));
+      isSlowNet ||
+      window.innerWidth < 640 ||
+      (typeof navigator !== "undefined" && (navigator.hardwareConcurrency || 4) <= 4);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isConstrainedDevice ? 1.15 : 1.5));
     renderer.toneMapping = ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.86;
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = !isConstrainedDevice;
     renderer.shadowMap.type = PCFShadowMap;
     renderer.domElement.style.width = "100%";
     renderer.domElement.style.height = "100%";
@@ -814,9 +871,8 @@ export function PrintPhysicsCanvas({
     scene.add(new HemisphereLight(0xe2e8f0, 0x0f172a, 0.42));
     const keyLight = new DirectionalLight(0xfffcf5, 1.45);
     keyLight.position.set(5, 9, 8);
-    keyLight.castShadow = true;
-    const shadowSize = isConstrainedDevice ? 512 : 768;
-    keyLight.shadow.mapSize.set(shadowSize, shadowSize);
+    keyLight.castShadow = !isConstrainedDevice;
+    keyLight.shadow.mapSize.set(512, 512);
     keyLight.shadow.camera.near = 1;
     keyLight.shadow.camera.far = 24;
     keyLight.shadow.camera.left = -3.6;
@@ -840,8 +896,9 @@ export function PrintPhysicsCanvas({
     const pageTextures = [0, 1, 2].map((i) => trackTex(createPrintedPageTexture(i)));
     const sparkTex = trackTex(createSparkTexture());
     const shadowTex = trackTex(createShadowDiscTexture());
+    const brandDecalTex = trackTex(createPrinterBrandDecalTexture());
 
-    const printerObj = buildRealStudioPrinter(trackGeo, trackMat, shadowTex, pageTextures[0]);
+    const printerObj = buildRealStudioPrinter(trackGeo, trackMat, shadowTex, pageTextures[0], brandDecalTex);
     scene.add(printerObj.group);
 
     // Lazily constructed on idle / scroll so Frame 1 does not pay QR/UPI texture & ExtrudeGeometry cost
@@ -870,7 +927,7 @@ export function PrintPhysicsCanvas({
       ),
     );
 
-    const SHEET_POOL_SIZE = 7;
+    const SHEET_POOL_SIZE = isConstrainedDevice ? 14 : 20;
     const sheetPool: EjectedSheet[] = Array.from({ length: SHEET_POOL_SIZE }, (_, idx) => {
       const mat = trackMat(pageMats[idx % pageMats.length].clone());
       const mesh = new Mesh(sheetGeo, mat);
@@ -968,8 +1025,12 @@ export function PrintPhysicsCanvas({
     let readyNotified = false;
     let rafId = 0;
     let spawnAccumulator = 0;
-    let lastScrollBucket = -1;
-    const clock = new Clock();
+    let prevStepIdx = -1;
+    let burstRemaining = 0;
+    let burstCooldown = 0;
+    let printerFinished = false;
+    const timer = new Timer();
+    timer.connect(document);
 
     const idleTimer = window.setTimeout(() => {
       if (isDisposed) return;
@@ -992,11 +1053,18 @@ export function PrintPhysicsCanvas({
       slot.mesh.visible = true;
       slot.mesh.position.copy(originWorld);
 
-      const spreadX = isMobile ? 2.8 : 4.2;
-      const speed = (2.8 + Math.random() * 2.6) * power;
-      slot.vx = forwardDirWorld.x * speed + (Math.random() - 0.5) * spreadX;
-      slot.vy = 0.85 + Math.random() * 2.1;
-      slot.vz = Math.max(0.9, forwardDirWorld.z * speed * 0.65 + Math.random() * 2.1);
+      if (isMobile) {
+        slot.maxAge = 3.2 + Math.random() * 0.9;
+        slot.vx = forwardDirWorld.x * 0.45 + (Math.random() - 0.5) * 2.2;
+        slot.vy = -0.35 - Math.random() * 0.95;
+        slot.vz = 0.25 + Math.random() * 0.75;
+      } else {
+        const spreadX = 4.2;
+        const speed = (2.8 + Math.random() * 2.6) * power;
+        slot.vx = forwardDirWorld.x * speed + (Math.random() - 0.5) * spreadX;
+        slot.vy = 0.85 + Math.random() * 2.1;
+        slot.vz = Math.max(0.9, forwardDirWorld.z * speed * 0.65 + Math.random() * 2.1);
+      }
 
       slot.rotSpeedX = (Math.random() - 0.5) * 1.05;
       slot.rotSpeedY = (Math.random() - 0.5) * 1.25;
@@ -1019,13 +1087,14 @@ export function PrintPhysicsCanvas({
     const printerSlotWorld = new Vector3();
     const mouthDir = new Vector3();
 
-    const animate = () => {
+    const animate = (timestamp?: number) => {
       if (isDisposed || !renderer) return;
       rafId = requestAnimationFrame(animate);
       if (!isVisible) return;
 
-      const dt = Math.min(clock.getDelta(), 0.05);
-      const elapsed = clock.getElapsedTime();
+      timer.update(timestamp);
+      const dt = Math.min(timer.getDelta(), 0.05);
+      const elapsed = timer.getElapsed();
       const vpW = window.innerWidth;
       const vpH = window.innerHeight;
       const a = anchorsRef.current;
@@ -1061,9 +1130,16 @@ export function PrintPhysicsCanvas({
         keyLight.target.updateMatrixWorld();
 
         if (!reducedMotion) {
-          printerObj.roller.rotation.x = elapsed * (a.stepIndex === 3 ? 11 : 4);
-          printerObj.scannerBar.position.z = Math.sin(elapsed * (a.stepIndex >= 2 ? 4.2 : 1.6)) * 0.56;
-          printerObj.ledStripMat.emissiveIntensity = a.stepIndex >= 2 ? 2.1 + Math.sin(elapsed * 8) * 0.45 : 1.3;
+          const isStoppedDone = !a.heroBeamActive && a.stepIndex === 3 && printerFinished;
+          if (!isStoppedDone) {
+            printerObj.roller.rotation.x = elapsed * (a.stepIndex === 3 ? 13 : 4);
+            printerObj.scannerBar.position.z = Math.sin(elapsed * (a.stepIndex >= 2 ? 4.2 : 1.6)) * 0.56;
+          }
+          printerObj.ledStripMat.emissiveIntensity = isStoppedDone
+            ? 1.85
+            : a.stepIndex >= 2
+              ? 2.1 + Math.sin(elapsed * 8) * 0.45
+              : 1.3;
         }
         printerObj.group.updateMatrixWorld(true);
         printerObj.topAnchor.getWorldPosition(printerTopWorld);
@@ -1089,11 +1165,11 @@ export function PrintPhysicsCanvas({
         const up = ensureUpiProp();
         up.upiGroup.visible = a.upiVisible;
         if (a.upiVisible) {
-          const upiWorld = screenToWorld(a.upiX, a.upiY, vpW, vpH, camera, 1.2);
-          up.upiGroup.position.set(upiWorld.x, upiWorld.y + Math.sin(elapsed * 2.1) * 0.05, 1.2);
-          up.upiGroup.scale.setScalar(0.84);
-          up.upiGroup.rotation.y = Math.sin(elapsed * 1.45) * 0.42 + mouseNdcX * 0.16;
-          up.upiGroup.rotation.x = Math.sin(elapsed * 1.1) * 0.08 - mouseNdcY * 0.08;
+          const upiWorld = screenToWorld(a.upiX, a.upiY, vpW, vpH, camera, -1.2);
+          up.upiGroup.position.set(upiWorld.x, upiWorld.y + Math.sin(elapsed * 2.1) * 0.05, -1.2);
+          up.upiGroup.scale.setScalar(vpW < 640 ? 1.35 : 1.65);
+          up.upiGroup.rotation.y = Math.sin(elapsed * 1.15) * 0.35 + mouseNdcX * 0.12;
+          up.upiGroup.rotation.x = Math.sin(elapsed * 0.95) * 0.06 - mouseNdcY * 0.06;
           up.upiOuterRing.rotation.z = elapsed * 0.35;
         }
       }
@@ -1108,7 +1184,12 @@ export function PrintPhysicsCanvas({
         const sy = useHeroBeam ? a.heroPhoneY : a.howPhoneY;
         p0.copy(screenToWorld(sx, sy, vpW, vpH, camera, 0.4));
         p1.copy(printerTopWorld);
-        pMid.set((p0.x + p1.x) * 0.5, Math.max(p0.y, p1.y) + (useHeroBeam ? (vpW < 640 ? 0.95 : 1.35) : 1.6), -0.6);
+        const isVerticalHow = useHowBeam && vpW < 1024;
+        if (isVerticalHow) {
+          pMid.set((p0.x + p1.x) * 0.5 + 1.35, (p0.y + p1.y) * 0.5, -0.45);
+        } else {
+          pMid.set((p0.x + p1.x) * 0.5, Math.max(p0.y, p1.y) + (useHeroBeam ? (vpW < 640 ? 0.95 : 1.35) : 1.6), -0.6);
+        }
 
         const attr = beamGeo.getAttribute("position") as BufferAttribute;
         for (let i = 0; i < BEAM_COUNT; i++) {
@@ -1146,23 +1227,38 @@ export function PrintPhysicsCanvas({
       }
 
       const isMobileVp = vpW < 640;
+      if (!a.heroBeamActive && a.stepIndex !== prevStepIdx) {
+        if (a.stepIndex === 3 && !reducedMotion) {
+          burstRemaining = isMobileVp ? 12 : 18;
+          burstCooldown = 0;
+          printerFinished = false;
+        } else {
+          burstRemaining = 0;
+          printerFinished = false;
+        }
+        prevStepIdx = a.stepIndex;
+      }
+
       if (!reducedMotion && a.printerVisible) {
         mouthDir.set(0, 0, 1).applyQuaternion(printerObj.group.quaternion).normalize();
-        const velocityBoost = Math.min(0.65, a.scrollVelocity * 0.03);
-        const rate = (a.stepIndex >= 3 ? 0.95 : 0.28) + velocityBoost;
-        spawnAccumulator += dt * rate;
-        while (spawnAccumulator >= 1) {
-          spawnAccumulator -= 1;
-          spawnPrintedSheet(printerSlotWorld, mouthDir, 0.9 + velocityBoost * 0.15, isMobileVp);
-        }
 
-        const bucket = Math.floor(a.scrollProgress * 4);
-        if (bucket !== lastScrollBucket && a.scrollProgress > 0.12) {
-          const burstCount = a.stepIndex >= 3 ? 2 : 1;
-          for (let b = 0; b < burstCount; b++) {
-            spawnPrintedSheet(printerSlotWorld, mouthDir, 1.0, isMobileVp);
+        if (a.heroBeamActive) {
+          const velocityBoost = Math.min(0.5, a.scrollVelocity * 0.025);
+          spawnAccumulator += dt * (0.24 + velocityBoost);
+          while (spawnAccumulator >= 1) {
+            spawnAccumulator -= 1;
+            spawnPrintedSheet(printerSlotWorld, mouthDir, 0.9, isMobileVp);
           }
-          lastScrollBucket = bucket;
+        } else if (a.stepIndex === 3 && burstRemaining > 0) {
+          burstCooldown -= dt;
+          while (burstCooldown <= 0 && burstRemaining > 0) {
+            spawnPrintedSheet(printerSlotWorld, mouthDir, 1.25, isMobileVp);
+            burstRemaining -= 1;
+            burstCooldown += 0.055;
+            if (burstRemaining === 0) {
+              printerFinished = true;
+            }
+          }
         }
       }
 
@@ -1179,11 +1275,24 @@ export function PrintPhysicsCanvas({
         }
 
         const life = s.age / s.maxAge;
-        s.vx = s.vx * (1 - dt * 0.45) + mouseNdcX * dt * 1.0;
-        s.vy = s.vy * (1 - dt * 0.42) - dt * 1.15 - mouseNdcY * dt * 0.6;
-        s.vz = s.vz * (1 - dt * 0.58);
-
-        s.mesh.position.x += s.vx * dt + Math.sin(elapsed * 2.4 + s.flutterPhase) * dt * 0.4;
+        if (isMobileVp) {
+          s.vx = s.vx * (1 - dt * 1.15);
+          s.vy = s.vy * (1 - dt * 0.25) - dt * 1.85;
+          s.vz = s.vz * (1 - dt * 0.9);
+          s.mesh.position.x += s.vx * dt + Math.sin(elapsed * 2.6 + s.flutterPhase) * dt * 0.28;
+          if (s.mesh.position.x > 2.1) {
+            s.mesh.position.x = 2.1;
+            s.vx = -Math.abs(s.vx) * 0.5;
+          } else if (s.mesh.position.x < -2.1) {
+            s.mesh.position.x = -2.1;
+            s.vx = Math.abs(s.vx) * 0.5;
+          }
+        } else {
+          s.vx = s.vx * (1 - dt * 0.45) + mouseNdcX * dt * 1.0;
+          s.vy = s.vy * (1 - dt * 0.42) - dt * 1.15 - mouseNdcY * dt * 0.6;
+          s.vz = s.vz * (1 - dt * 0.58);
+          s.mesh.position.x += s.vx * dt + Math.sin(elapsed * 2.4 + s.flutterPhase) * dt * 0.4;
+        }
         s.mesh.position.y += s.vy * dt;
         s.mesh.position.z += s.vz * dt;
 
@@ -1220,6 +1329,7 @@ export function PrintPhysicsCanvas({
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibility);
       themeObserver.disconnect();
+      timer.dispose();
 
       pool.geometries.forEach((g) => g.dispose());
       pool.materials.forEach((m) => m.dispose());
@@ -1234,7 +1344,9 @@ export function PrintPhysicsCanvas({
   return (
     <div
       ref={hostRef}
-      className="fixed inset-0 pointer-events-none select-none z-10"
+      className={`fixed inset-0 pointer-events-none select-none z-[1] transition-[opacity,transform] duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+        visible ? "opacity-85 scale-100" : "opacity-0 scale-[0.985]"
+      }`}
       aria-hidden="true"
     />
   );

@@ -20,13 +20,13 @@ type LinkButtonProps = {
 
 const variants: Record<ButtonVariant, string> = {
   primary:
-    "bg-emerald-600 text-white border border-emerald-700 shadow-md shadow-emerald-900/15 btn-tactile-primary hover:bg-emerald-700 focus-visible:ring-emerald-500 active:scale-[0.985] dark:bg-emerald-500 dark:text-slate-950 dark:border-emerald-400 dark:hover:bg-emerald-400",
+    "btn-dir btn-dir-emerald bg-emerald-600 text-white border border-emerald-700 shadow-md shadow-emerald-900/15 btn-tactile-primary focus-visible:ring-emerald-500 active:scale-[0.985] dark:bg-emerald-500 dark:text-slate-950 dark:border-emerald-400",
   secondary:
-    "border border-slate-200 bg-white text-slate-900 shadow-xs btn-tactile-secondary hover:bg-slate-50 hover:border-slate-300 focus-visible:ring-emerald-500 active:scale-[0.985] dark:border-white/[0.12] dark:bg-[#151922] dark:text-slate-100 dark:hover:bg-[#1d222e] dark:hover:border-white/20",
+    "btn-dir btn-dir-light border border-slate-200 bg-white text-slate-900 shadow-xs btn-tactile-secondary focus-visible:ring-emerald-500 active:scale-[0.985] dark:border-white/[0.12] dark:bg-[#151922] dark:text-slate-100",
   ghost:
-    "text-slate-900 hover:bg-black/[0.04] hover:text-black focus-visible:ring-emerald-500 active:scale-[0.985] transition-colors dark:text-slate-200 dark:hover:bg-white/[0.06] dark:hover:text-white",
+    "text-slate-900 hover:-translate-y-0.5 hover:bg-black/[0.05] hover:text-black focus-visible:ring-emerald-500 active:scale-[0.985] transition-all dark:text-slate-200 dark:hover:bg-white/[0.08] dark:hover:text-white",
   danger:
-    "bg-rose-600 text-white border border-rose-700 shadow-xs hover:bg-rose-700 active:scale-[0.985] focus-visible:ring-rose-500",
+    "btn-dir btn-dir-dark bg-rose-600 text-white border border-rose-700 shadow-xs hover:shadow-md active:scale-[0.985] focus-visible:ring-rose-500",
 };
 const sizes: Record<ButtonSize, string> = {
   sm: "h-8 px-3 text-xs font-semibold rounded-lg",
@@ -34,7 +34,7 @@ const sizes: Record<ButtonSize, string> = {
   lg: "h-12 px-6 text-base font-bold rounded-xl",
 };
 const base =
-  "inline-flex items-center justify-center gap-2 font-semibold cursor-pointer select-none transition-all outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 tracking-tight";
+  "inline-flex items-center justify-center gap-2 font-semibold cursor-pointer select-none transition-all duration-200 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 tracking-tight";
 
 export function Button(props: ButtonProps): React.JSX.Element;
 export function Button(props: LinkButtonProps): React.JSX.Element;

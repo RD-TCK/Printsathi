@@ -7,7 +7,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { Logo } from "@/components/ui/logo";
 import { cn } from "@/lib/utils";
 
-export function SiteHeader() {
+export function SiteHeader({ heroSurface = false }: { heroSurface?: boolean }) {
   const [open, setOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
@@ -35,24 +35,25 @@ export function SiteHeader() {
 
   return (
     <>
-      {/* Invisible spacer in flow (exactly 64px / h-16) so page content never jumps */}
-      <div className="h-16 w-full shrink-0" aria-hidden="true" />
-
-      {/* Header Shell: interpolates padding & width smoothly instead of snapping max-w-none <-> max-w-6xl */}
-      <header
+      {/* Spacer matching navbar height; inherits hero surface tint on / so top corners never expose white */}
+      <div
         className={cn(
-          "fixed top-0 inset-x-0 z-50 pointer-events-none transition-[padding] duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
-          scrolled
-            ? "pt-3 px-3 sm:pt-4 sm:px-6 lg:px-10 xl:px-[calc(50%-560px)]"
-            : "pt-0 px-0"
+          "h-16 w-full shrink-0",
+          heroSurface && "bg-[#e8f6ee] dark:bg-[#17232e]"
         )}
-      >
+        aria-hidden="true"
+      />
+
+      {/* Fixed header wrapper: flex-col items-center so mobile dropdown stacks cleanly below navbar */}
+      <header className="fixed top-0 inset-x-0 z-50 pointer-events-none flex flex-col items-center">
         <div
           className={cn(
-            "w-full flex items-center justify-between pointer-events-auto select-none backdrop-blur-xl border transition-[height,padding,border-radius,background-color,border-color,box-shadow] duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+            "mx-auto w-full flex items-center justify-between pointer-events-auto select-none backdrop-blur-md border transition-[transform,max-width,height,padding,border-radius,background-color,border-color,box-shadow] duration-[550ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[transform,max-width]",
             scrolled
-              ? "h-14 px-4 sm:px-6 rounded-[28px] bg-white/92 border-slate-200/80 shadow-[0_12px_36px_rgba(15,26,18,0.1)] dark:bg-[#1a2232]/94 dark:border-white/[0.1] dark:shadow-[0_14px_38px_rgba(0,0,0,0.45)]"
-              : "h-16 px-6 lg:px-10 xl:px-12 rounded-none bg-[#fafaf8]/95 border-t-transparent border-x-transparent border-b-[#e7e3dc]/80 shadow-[0_1px_8px_-3px_rgba(15,26,18,0.04)] dark:bg-[#121722]/92 dark:border-b-white/[0.1] dark:shadow-[0_1px_12px_-3px_rgba(0,0,0,0.35)]"
+              ? "translate-y-3 sm:translate-y-4 max-w-[min(1120px,calc(100vw-24px))] h-14 px-4 sm:px-6 rounded-[28px] bg-white/92 border-slate-200/80 shadow-[0_12px_36px_rgba(15,26,18,0.1)] dark:bg-[#1a2232]/94 dark:border-white/[0.1] dark:shadow-[0_14px_38px_rgba(0,0,0,0.45)]"
+              : heroSurface
+                ? "translate-y-0 max-w-[100vw] h-16 px-6 lg:px-10 xl:px-12 rounded-[0px] border-transparent bg-[#e8f6ee]/95 shadow-none dark:bg-[#17232e]/92"
+                : "translate-y-0 max-w-[100vw] h-16 px-6 lg:px-10 xl:px-12 rounded-[0px] border-transparent bg-[#fafaf8]/95 shadow-none dark:bg-[#121722]/92"
           )}
         >
           {/* ━━━ Left: Brand / Logo ━━━ */}
@@ -76,24 +77,29 @@ export function SiteHeader() {
               ].map((item) => (
                 <Link
                   key={item.label}
-                  className="rounded-lg px-3 py-1.5 text-[13px] font-medium text-slate-600 transition-colors hover:bg-black/[0.04] hover:text-brand-950 dark:text-slate-300 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                  className="group relative rounded-lg px-3 py-1.5 text-[13px] font-medium text-slate-600 transition-all duration-200 hover:-translate-y-0.5 hover:bg-black/[0.05] hover:text-brand-950 active:scale-[0.97] dark:text-slate-300 dark:hover:bg-white/[0.08] dark:hover:text-white"
                   href={item.href}
                   prefetch={true}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-3 bottom-0.5 h-[2px] origin-center scale-x-0 rounded-full bg-emerald-600 transition-transform duration-200 group-hover:scale-x-100 dark:bg-emerald-400"
+                  />
                 </Link>
               ))}
 
-              {/* Windows Agent with micro-badge */}
+              {/* Windows Agent */}
               <Link
-                className="group flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium text-slate-600 transition-colors hover:bg-black/[0.04] hover:text-brand-950 dark:text-slate-300 dark:hover:bg-white/[0.06] dark:hover:text-white"
+                className="group relative rounded-lg px-3 py-1.5 text-[13px] font-medium text-slate-600 transition-all duration-200 hover:-translate-y-0.5 hover:bg-black/[0.05] hover:text-brand-950 active:scale-[0.97] dark:text-slate-300 dark:hover:bg-white/[0.08] dark:hover:text-white"
                 href="/download"
                 prefetch={true}
               >
                 <span>Windows Agent</span>
-                <span className="rounded bg-brand-100/70 px-1.5 py-0.5 text-[10px] font-mono font-medium text-brand-800 border border-brand-200/60 transition-colors group-hover:bg-brand-200/70 dark:bg-emerald-950/90 dark:text-emerald-300 dark:border-emerald-800/70 dark:group-hover:bg-emerald-900/70">
-                  v1.8
-                </span>
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-3 bottom-0.5 h-[2px] origin-center scale-x-0 rounded-full bg-emerald-600 transition-transform duration-200 group-hover:scale-x-100 dark:bg-emerald-400"
+                />
               </Link>
             </nav>
 
@@ -104,20 +110,24 @@ export function SiteHeader() {
 
             {/* Shop Login */}
             <Link
-              className="px-2.5 py-1.5 text-[13px] font-medium text-slate-600 transition-colors hover:text-brand-950 dark:text-slate-300 dark:hover:text-white"
+              className="group relative rounded-lg px-3 py-1.5 text-[13px] font-medium text-slate-600 transition-all duration-200 hover:-translate-y-0.5 hover:bg-black/[0.05] hover:text-brand-950 active:scale-[0.97] dark:text-slate-300 dark:hover:bg-white/[0.08] dark:hover:text-white"
               href="/login"
               prefetch={true}
             >
-              Shop login
+              <span>Shop login</span>
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-3 bottom-0.5 h-[2px] origin-center scale-x-0 rounded-full bg-emerald-600 transition-transform duration-200 group-hover:scale-x-100 dark:bg-emerald-400"
+              />
             </Link>
 
-            {/* ━━━ Right-Most: ₹100 for 7 Days Trial CTA Button ━━━ */}
+            {/* ━━━ Right-Most: Try 7 days for ₹100 CTA Button ━━━ */}
             <Link
               href="/register"
               prefetch={true}
-              className="group relative inline-flex items-center justify-center overflow-hidden rounded-full bg-brand-950 px-3.5 py-1.5 text-xs font-semibold text-brand-50 shadow-xs hover:bg-brand-900 active:scale-[0.98] transition-all border border-brand-800/80 dark:bg-emerald-500 dark:text-slate-950 dark:border-emerald-400 dark:hover:bg-emerald-400 shrink-0"
+              className="btn-dir btn-dir-dark group relative inline-flex items-center justify-center overflow-hidden rounded-full bg-brand-950 px-3.5 py-1.5 text-xs font-semibold text-brand-50 shadow-xs hover:-translate-y-0.5 hover:scale-[1.03] hover:shadow-md hover:shadow-emerald-950/20 active:scale-[0.97] border border-brand-800/80 dark:bg-emerald-500 dark:text-slate-950 dark:border-emerald-400 shrink-0"
             >
-              <span>₹100 for 7 Days Trial</span>
+              <span>Try 7 days for ₹100</span>
             </Link>
           </div>
 
@@ -125,7 +135,7 @@ export function SiteHeader() {
           <div className="flex items-center gap-2 md:hidden pointer-events-auto">
             <ThemeToggle />
             <button
-              className="flex size-9 items-center justify-center rounded-lg border border-[#e7e3dc] bg-white/90 text-brand-900 transition-colors hover:bg-[#f2eee6] active:scale-95 dark:border-white/[0.12] dark:bg-[#1b2233] dark:text-slate-200 dark:hover:bg-[#232c41]"
+              className="flex size-9 items-center justify-center rounded-lg border border-[#e7e3dc] bg-white/90 text-brand-900 transition-all duration-200 hover:-translate-y-0.5 hover:scale-105 hover:bg-[#f2eee6] hover:shadow-sm active:scale-95 dark:border-white/[0.12] dark:bg-[#1b2233] dark:text-slate-200 dark:hover:bg-[#232c41]"
               aria-label={open ? "Close menu" : "Open menu"}
               onClick={() => setOpen(!open)}
             >
@@ -138,10 +148,10 @@ export function SiteHeader() {
         {open ? (
           <div
             className={cn(
-              "md:hidden transition-all duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)] pointer-events-auto",
+              "md:hidden transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] pointer-events-auto",
               scrolled
-                ? "mt-2 w-full rounded-2xl border border-slate-200/80 bg-white/95 backdrop-blur-xl p-5 shadow-2xl dark:border-white/[0.1] dark:bg-[#1a2232]/96"
-                : "w-full border-b border-[#e7e3dc] bg-[#fafaf8]/98 backdrop-blur-xl px-6 py-5 shadow-lg dark:border-white/[0.1] dark:bg-[#121722]/98"
+                ? "mt-5 w-[calc(100vw-24px)] max-w-[1120px] rounded-2xl border border-slate-200/80 bg-white/95 backdrop-blur-md p-5 shadow-2xl dark:border-white/[0.1] dark:bg-[#1a2232]/96"
+                : "w-full border-b border-[#e7e3dc] bg-[#fafaf8]/98 backdrop-blur-md px-6 py-5 shadow-lg dark:border-white/[0.1] dark:bg-[#121722]/98"
             )}
           >
             <nav className="flex flex-col gap-1">
@@ -167,9 +177,9 @@ export function SiteHeader() {
                   href="/register"
                   prefetch={true}
                   onClick={() => setOpen(false)}
-                  className="flex items-center justify-center rounded-full bg-brand-950 px-4 py-3 text-sm font-semibold text-brand-50 shadow-xs active:scale-[0.98] transition-all dark:bg-emerald-500 dark:text-slate-950"
+                  className="btn-dir btn-dir-dark flex items-center justify-center rounded-full bg-brand-950 px-4 py-3 text-sm font-semibold text-brand-50 shadow-xs active:scale-[0.98] dark:bg-emerald-500 dark:text-slate-950"
                 >
-                  <span>₹100 for 7 Days Trial</span>
+                  <span>Try 7 days for ₹100</span>
                 </Link>
               </div>
             </nav>

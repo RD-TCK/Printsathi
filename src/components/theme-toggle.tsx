@@ -49,11 +49,15 @@ export function ThemeToggle({ className }: { className?: string }) {
       aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
       title={isDark ? "Switch to light mode" : "Switch to dark mode"}
       className={cn(
-        "inline-flex size-8 sm:size-9 items-center justify-center rounded-lg border border-slate-200/90 bg-white/90 text-slate-700 transition-colors hover:bg-slate-100 hover:text-brand-950 active:scale-95 cursor-pointer dark:border-white/[0.1] dark:bg-[#151922] dark:text-slate-300 dark:hover:bg-[#1d222e] dark:hover:text-white",
+        "group inline-flex size-8 sm:size-9 items-center justify-center rounded-lg text-slate-600 transition-all duration-200 hover:-translate-y-0.5 hover:bg-black/[0.05] hover:text-slate-950 active:scale-95 cursor-pointer dark:text-slate-300 dark:hover:bg-white/[0.08] dark:hover:text-white",
         className,
       )}
     >
-      {isDark ? <Sun className="size-4 text-amber-400" /> : <Moon className="size-4" />}
+      {isDark ? (
+        <Sun className="size-4 transition-transform duration-200 group-hover:rotate-12" />
+      ) : (
+        <Moon className="size-4 transition-transform duration-200 group-hover:-rotate-12" />
+      )}
     </button>
   );
 }

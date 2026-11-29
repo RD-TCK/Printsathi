@@ -199,7 +199,7 @@ html.dark .gradient-text {
   animation: floatDrift 8s ease-in-out 2s infinite;
 }
 
-/* ─── Minimal Scroll Indicator ─── */
+/* ─── Minimal Scroll Indicator & Step Enter Animation ─── */
 @keyframes scrollDown {
 
   0%,
@@ -216,6 +216,139 @@ html.dark .gradient-text {
 
 .animate-scroll-down {
   animation: scrollDown 2s ease-in-out infinite;
+}
+
+@keyframes stepEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 36px, 0);
+  }
+
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-step-enter {
+  animation: stepEnter 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ─── Cursor-Aware Directional Button Fill ─── */
+.btn-dir {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  transition-property: color, background-color, border-color, transform, box-shadow;
+  transition-duration: 540ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-dir::before {
+  content: "";
+  position: absolute;
+  left: var(--btn-x, 50%);
+  top: var(--btn-y, 50%);
+  width: 260%;
+  aspect-ratio: 1;
+  border-radius: 9999px;
+  background-color: var(--btn-fill, #059669);
+  transform: translate(-50%, -50%) scale(0);
+  opacity: 0;
+  pointer-events: none;
+  z-index: -1;
+  transition:
+    transform 820ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 650ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-dir:hover::before,
+.btn-dir:focus-visible::before {
+  transform: translate(-50%, -50%) scale(1);
+  opacity: 1;
+}
+
+.btn-dir-dark {
+  --btn-fill: #059669;
+}
+
+.btn-dir-dark:hover {
+  border-color: #059669;
+  color: #ffffff;
+}
+
+html.dark .btn-dir-dark {
+  --btn-fill: #064e3b;
+}
+
+html.dark .btn-dir-dark:hover {
+  border-color: #34d399;
+  color: #ffffff;
+}
+
+.btn-dir-emerald {
+  --btn-fill: #062313;
+}
+
+.btn-dir-emerald:hover {
+  border-color: #062313;
+  color: #ffffff;
+}
+
+html.dark .btn-dir-emerald {
+  --btn-fill: #065f46;
+}
+
+html.dark .btn-dir-emerald:hover {
+  border-color: #34d399;
+  color: #ffffff;
+}
+
+.btn-dir-light {
+  --btn-fill: #059669;
+}
+
+.btn-dir-light:hover {
+  border-color: #059669;
+  color: #ffffff;
+}
+
+.btn-dir-light:hover svg {
+  color: #ffffff;
+  fill: currentColor;
+}
+
+html.dark .btn-dir-light {
+  --btn-fill: #10b981;
+}
+
+html.dark .btn-dir-light:hover {
+  border-color: #34d399;
+  color: #062313;
+}
+
+html.dark .btn-dir-light:hover svg {
+  color: #062313;
+  fill: currentColor;
+}
+
+.btn-dir-ghost-dark {
+  --btn-fill: #10b981;
+}
+
+.btn-dir-ghost-dark:hover {
+  border-color: #34d399;
+  color: #062313;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-step-enter {
+    animation: none;
+  }
+
+  .btn-dir::before {
+    transition: none;
+  }
 }
 
 /* ─── Precision Tactile Controls ─── */

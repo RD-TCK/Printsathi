@@ -15,6 +15,7 @@ const staticPages: Array<{
   includeImages?: boolean;
 }> = [
   { path: "", priority: 1.0, changeFrequency: "weekly", includeImages: true },
+  { path: "/print-automation", priority: 0.95, changeFrequency: "weekly", includeImages: true },
   { path: "/printing-software", priority: 0.9, changeFrequency: "weekly", includeImages: true },
   { path: "/xerox-shop-software", priority: 0.9, changeFrequency: "weekly", includeImages: true },
   { path: "/digital-printing-service", priority: 0.9, changeFrequency: "weekly", includeImages: true },

@@ -1,9 +1,10 @@
 import Link from "next/link";
-import { ArrowRight, Download } from "lucide-react";
+import { ArrowRight, Check, Download, X } from "lucide-react";
 import { SiteHeader } from "@/components/site-header";
-import { FeatureGrid, FaqList, MarketingFooter, TrialCallout, faqItems, workflowSteps } from "@/components/marketing-site";
+import { FaqList, MarketingFooter, faqItems, workflowSteps } from "@/components/marketing-site";
 import { Button } from "@/components/ui/button";
 import { LandingScrollStage } from "@/components/landing-scroll-stage";
+import { StatsStrip } from "@/components/stats-strip";
 import { SupportedPrinters } from "@/components/supported-printers";
 import { JsonLd } from "@/components/json-ld";
 import { faqJsonLd, howToJsonLd, pageMetadata, softwareJsonLd } from "@/lib/seo";
@@ -41,7 +42,7 @@ export default function Home() {
           }),
         ]}
       />
-      <SiteHeader />
+      <SiteHeader heroSurface />
 
       <main className="relative isolate">
         {/* Hero + Scroll-Driven Right->Left Printer & How It Works 3D Simulation */}
@@ -49,165 +50,146 @@ export default function Home() {
 
         {/* Solid Foreground Sections sit at z-20 above PrintPhysicsCanvas (z-10) */}
         <div className="relative z-20 bg-white dark:bg-[#121722]">
-          {/* ━━━ SPECS STRIP ━━━ */}
-          <section id="stats-strip" className="border-b border-line dark:border-white/[0.09] dark:bg-[#161c2a]">
-            <div className="mx-auto max-w-7xl">
-              <div className="grid grid-cols-2 md:grid-cols-4 divide-x divide-y md:divide-y-0 divide-line dark:divide-white/[0.08]">
-                {[
-                  { stat: "< 500ms", label: "Spooler dispatch" },
-                  { stat: "USB & LAN", label: "Any Windows printer" },
-                  { stat: "Razorpay", label: "UPI & cash queue" },
-                  { stat: "< 48 MB", label: "Tray memory usage" },
-                ].map(({ stat, label }) => (
-                  <div key={label} className="px-4 py-6 sm:px-6 sm:py-8 text-left sm:text-center">
-                    <p className="text-xl sm:text-3xl font-semibold font-mono text-brand-950 dark:text-white tabular-nums tracking-tight">
-                      {stat}
-                    </p>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      {label}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </section>
+          {/* ━━━ SPECS STRIP (Scroll Reveal) ━━━ */}
+          <StatsStrip />
 
-          {/* ━━━ BEFORE vs AFTER COMPARISON ━━━ */}
-          <section className="py-14 sm:py-20 lg:py-24 px-4 sm:px-6 lg:px-8">
+          {/* ━━━ BEFORE vs AFTER VISUAL COMPARISON ━━━ */}
+          <section className="py-14 sm:py-20 lg:py-24 px-4 sm:px-6 lg:px-8 font-sans">
             <div className="mx-auto max-w-5xl">
-              <div className="max-w-2xl">
-                <p className="text-xs font-mono font-medium uppercase tracking-[0.12em] text-emerald-700 dark:text-emerald-400">
-                  Counter workflow
-                </p>
-                <h2 className="mt-2 text-2xl sm:text-4xl font-bold tracking-tight text-brand-950 dark:text-white leading-[1.15]">
-                  What changes at the counter.
-                </h2>
-                <p className="mt-3 text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-400">
-                  Customers upload and pay from their phone so you skip file downloads, manual page counting, and payment checks.
-                </p>
-              </div>
+              <h2 className="text-center font-sans text-3xl sm:text-4xl font-bold tracking-[-0.03em] text-brand-950 dark:text-white leading-[1.12]">
+                Skip the counter chaos.
+              </h2>
 
-              <div className="mt-8 sm:mt-10 rounded-2xl border border-line dark:border-white/[0.11] bg-white dark:bg-[#192030] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_22px_50px_-18px_rgba(0,0,0,0.55)] overflow-hidden">
-                {/* Desktop Column Header */}
-                <div className="hidden md:grid md:grid-cols-[180px_1fr_1.05fr] border-b border-line dark:border-white/[0.09] text-xs font-semibold">
-                  <div className="px-6 py-3.5 text-slate-500 dark:text-slate-300 bg-slate-50/70 dark:bg-[#141a28]">
-                    Stage
-                  </div>
-                  <div className="px-6 py-3.5 text-slate-500 dark:text-slate-300 bg-slate-50/70 dark:bg-[#141a28]">
+              <div className="mt-8 sm:mt-10 grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
+                {/* Left: Manual Counter */}
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-6 sm:p-8 dark:border-white/10 dark:bg-[#151b28]">
+                  <span className="block font-sans text-base font-bold tracking-[-0.02em] text-slate-900 dark:text-slate-100">
                     Manual counter
-                  </div>
-                  <div className="px-6 py-3.5 border-l border-emerald-200/80 dark:border-emerald-500/25 bg-emerald-50/85 dark:bg-[#152824] dark:bg-gradient-to-b dark:from-emerald-500/[0.16] dark:to-emerald-500/[0.07] text-emerald-800 dark:text-emerald-300 flex items-center justify-between">
-                    <span>With Printiva</span>
-                    <span className="font-mono text-[11px] font-medium text-emerald-700/80 dark:text-emerald-400/80">
-                      Automated
-                    </span>
+                  </span>
+
+                  <div className="mt-5 space-y-3">
+                    {[
+                      "Download files from WhatsApp",
+                      "Plug in customer pen drives",
+                      "Count pages and calculate rates",
+                      "Check UPI and click Ctrl+P",
+                    ].map((item) => (
+                      <div
+                        key={item}
+                        className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 font-sans text-sm font-medium text-slate-600 dark:border-white/10 dark:bg-[#192030] dark:text-slate-300"
+                      >
+                        <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-slate-400 dark:bg-white/10 dark:text-slate-400">
+                          <X className="size-3" />
+                        </span>
+                        <span>{item}</span>
+                      </div>
+                    ))}
                   </div>
                 </div>
 
-                <div className="divide-y divide-line dark:divide-white/[0.08]">
-                  {[
-                    {
-                      num: "01",
-                      stage: "File intake",
-                      before: "WhatsApp downloads and customer USB pen drives filling counter storage.",
-                      after: "Customer scans counter QR and uploads straight from their phone browser.",
-                      result: "Zero file clutter",
-                    },
-                    {
-                      num: "02",
-                      stage: "Page pricing",
-                      before: "Opening files by hand to count B&W vs. color pages and compute totals.",
-                      after: "Automatic page count, color split, and per-page pricing before checkout.",
-                      result: "Live total upfront",
-                    },
-                    {
-                      num: "03",
-                      stage: "Payment",
-                      before: "Inspecting UPI screenshots on customer phones during busy hours.",
-                      after: "Razorpay verifies online UPI or issues a cash counter token number.",
-                      result: "Verified before print",
-                    },
-                    {
-                      num: "04",
-                      stage: "Printing",
-                      before: "Clicking through Ctrl+P, paper tray, and duplex dialogs for every order.",
-                      after: "Desktop agent routes B&W and color jobs straight to matching printers.",
-                      result: "< 500ms spool",
-                    },
-                  ].map((row) => (
-                    <div
-                      key={row.stage}
-                      className="grid md:grid-cols-[180px_1fr_1.05fr] text-sm leading-relaxed"
-                    >
-                      {/* Stage */}
-                      <div className="px-5 pt-5 pb-2 md:px-6 md:py-5 flex items-baseline gap-2.5">
-                        <span className="font-mono text-xs font-medium text-slate-400 dark:text-slate-500">
-                          {row.num}
-                        </span>
-                        <span className="font-semibold text-brand-950 dark:text-white">
-                          {row.stage}
-                        </span>
-                      </div>
+                {/* Right: With Printiva */}
+                <div className="rounded-2xl border border-emerald-200 bg-white p-6 sm:p-8 shadow-sm transition-transform duration-200 hover:-translate-y-0.5 dark:border-emerald-500/30 dark:bg-[#182230] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_20px_48px_-16px_rgba(0,0,0,0.55)]">
+                  <span className="block font-sans text-base font-bold tracking-[-0.02em] text-brand-950 dark:text-white">
+                    With Printiva
+                  </span>
 
-                      {/* Manual / Before */}
-                      <div className="px-5 pb-3 md:px-6 md:py-5 text-slate-500 dark:text-slate-400">
-                        <span className="md:hidden text-[11px] font-mono uppercase tracking-wider text-slate-400 dark:text-slate-500 block mb-1">
-                          Manual counter
+                  <div className="mt-5 space-y-3">
+                    {[
+                      "Customer uploads via desk QR",
+                      "Zero files or USB drives on PC",
+                      "Auto page count and UPI check",
+                      "Prints straight to your printers",
+                    ].map((item) => (
+                      <div
+                        key={item}
+                        className="flex items-center gap-3 rounded-xl border border-emerald-100 bg-emerald-50 px-4 py-3 font-sans text-sm font-medium text-brand-950 dark:border-emerald-500/20 dark:bg-[#132620] dark:text-slate-100"
+                      >
+                        <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950">
+                          <Check className="size-3" />
                         </span>
-                        {row.before}
+                        <span>{item}</span>
                       </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
 
-                      {/* With Printiva */}
-                      <div className="px-4 pb-4 md:p-0">
-                        <div className="h-full rounded-xl md:rounded-none border border-emerald-200/80 md:border-0 md:border-l md:border-emerald-200/80 dark:border-emerald-500/25 dark:md:border-emerald-500/25 bg-emerald-50/70 dark:bg-emerald-500/[0.10] dark:shadow-[inset_1px_0_0_rgba(52,211,153,0.14)] px-4 py-3 md:px-6 md:py-5 flex flex-col justify-between gap-2">
-                          <div>
-                            <span className="md:hidden text-[11px] font-mono font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 block mb-1">
-                              With Printiva
-                            </span>
-                            <p className="font-medium text-brand-950 dark:text-slate-100">
-                              {row.after}
-                            </p>
-                          </div>
-                          <span className="inline-flex w-fit items-center rounded border border-emerald-200/90 bg-white/80 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-800 dark:border-emerald-400/25 dark:bg-[#121926]/90 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] dark:text-emerald-300">
-                            {row.result}
-                          </span>
-                        </div>
-                      </div>
+          {/* ━━━ WHATSAPP + ₹100 TRIAL HIGHLIGHTS ━━━ */}
+          <section className="border-t border-slate-200 dark:border-white/10 font-sans">
+            <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+              <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-white/10">
+                {/* WhatsApp Ordering Support */}
+                <div className="py-12 sm:py-14 md:pr-10 flex flex-col justify-between">
+                  <div>
+                    <div aria-label="WhatsApp" className="inline-flex items-center">
+                      <svg viewBox="0 0 32 32" className="size-8" fill="none" aria-hidden="true">
+                        <circle cx="16" cy="16" r="16" fill="#25D366" />
+                        <path
+                          fillRule="evenodd"
+                          clipRule="evenodd"
+                          d="M16 7.4C11.25 7.4 7.4 11.21 7.4 15.92c0 1.69.5 3.34 1.45 4.74l-.95 3.45 3.55-.93a8.63 8.63 0 0 0 4.55 1.28c4.75 0 8.6-3.82 8.6-8.54C24.6 11.21 20.75 7.4 16 7.4Zm4.99 12.1c-.21.58-1.21 1.1-1.69 1.17-.43.06-.99.09-1.6-.1a14.4 14.4 0 0 1-1.45-.54c-2.55-1.1-4.21-3.68-4.34-3.85-.13-.17-1.03-1.37-1.03-2.62 0-1.25.65-1.86.88-2.11.23-.25.5-.31.67-.31h.48c.15 0 .36-.06.56.43.21.51.72 1.76.78 1.89.06.13.1.28.02.45-.08.17-.13.28-.25.43-.13.15-.27.33-.38.44-.13.13-.26.27-.11.53.15.25.67 1.11 1.44 1.8.99.88 1.83 1.16 2.09 1.29.25.13.4.11.55-.06.15-.17.63-.73.8-.98.17-.25.33-.21.56-.13.23.08 1.47.69 1.72.81.25.13.42.19.48.3.06.1.06.6-.15 1.18Z"
+                          fill="#FFFFFF"
+                        />
+                      </svg>
                     </div>
-                  ))}
+                    <h2 className="mt-4 font-sans text-2xl sm:text-3xl font-bold tracking-[-0.03em] text-brand-950 dark:text-white leading-[1.15]">
+                      Print from WhatsApp too.
+                    </h2>
+                    <p className="mt-3 font-sans text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-300 max-w-md">
+                      Customers message PDFs to your shop number, pay from a link, and your printer starts automatically.
+                    </p>
+                  </div>
+
+                  <div className="mt-6">
+                    <Link
+                      href="/features"
+                      className="btn-dir btn-dir-light group inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 font-sans text-sm font-semibold text-brand-950 dark:border-white/10 dark:bg-[#1a2232] dark:text-white"
+                    >
+                      All features
+                      <ArrowRight className="size-4 transition-transform duration-200 group-hover:translate-x-1" />
+                    </Link>
+                  </div>
+                </div>
+
+                {/* ₹100 7-Day Trial Plan */}
+                <div className="py-12 sm:py-14 md:pl-10 flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-baseline gap-2">
+                      <span className="font-sans text-2xl sm:text-3xl font-bold tracking-[-0.03em] text-brand-950 dark:text-white tabular-nums">
+                        ₹100
+                      </span>
+                      <span className="font-sans text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                        7-day trial
+                      </span>
+                    </div>
+                    <h2 className="mt-3 font-sans text-2xl sm:text-3xl font-bold tracking-[-0.03em] text-brand-950 dark:text-white leading-[1.15]">
+                      Test it on your counter PC.
+                    </h2>
+                    <p className="mt-3 font-sans text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-300 max-w-md">
+                      Includes QR and WhatsApp ordering. Continue for ₹699/month with 0% per-order commission.
+                    </p>
+                  </div>
+
+                  <div className="mt-6 flex flex-wrap items-center gap-3">
+                    <Link
+                      href="/register"
+                      className="btn-dir btn-dir-dark inline-flex items-center justify-center rounded-xl bg-brand-950 px-5 py-2.5 font-sans text-sm font-semibold text-white hover:-translate-y-0.5 hover:shadow-md dark:bg-emerald-500 dark:text-slate-950"
+                    >
+                      Try 7 days for ₹100
+                    </Link>
+                    <Link
+                      href="/pricing"
+                      className="btn-dir btn-dir-light inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-4 py-2.5 font-sans text-sm font-semibold text-slate-700 dark:border-white/10 dark:bg-[#1a2232] dark:text-slate-200"
+                    >
+                      Compare plans
+                    </Link>
+                  </div>
                 </div>
               </div>
             </div>
           </section>
-
-          <div className="section-glow-divider mx-auto max-w-5xl" />
-
-          {/* ━━━ FEATURES ━━━ */}
-          <section className="mx-auto max-w-7xl px-5 sm:px-6 py-14 sm:py-20 lg:py-24 lg:px-8">
-            <div className="grid gap-10 lg:grid-cols-[0.82fr_1.18fr] lg:gap-16 items-start">
-              <div className="lg:sticky lg:top-28 max-w-md">
-                <h2 className="text-2xl sm:text-4xl font-bold tracking-tight text-brand-950 dark:text-white leading-[1.15]">
-                  Built for daily print counters.
-                </h2>
-                <p className="mt-3 sm:mt-4 text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-400">
-                  Customers scan your QR, set options, and pay upfront while your Windows printer handles the rest.
-                </p>
-                <div className="mt-5 sm:mt-6">
-                  <Link
-                    href="/features"
-                    className="inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-700 hover:text-emerald-900 dark:text-emerald-400 dark:hover:text-emerald-300"
-                  >
-                    See full feature specs <ArrowRight className="size-4" />
-                  </Link>
-                </div>
-              </div>
-
-              <FeatureGrid limit={6} />
-            </div>
-          </section>
-
-          {/* ━━━ SUPPORTED PRINTERS CAROUSEL ━━━ */}
-          <SupportedPrinters />
 
           {/* ━━━ WINDOWS AGENT ━━━ */}
           <section className="bg-slate-50/75 dark:bg-[#161d2b] py-14 sm:py-20 lg:py-24 relative overflow-hidden text-ink dark:text-slate-100 border-y border-line dark:border-white/[0.09]">
@@ -233,7 +215,7 @@ export default function Home() {
                     </Button>
                     <Link
                       href="/shop/printer"
-                      className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-semibold text-brand-950 shadow-2xs transition-all hover:bg-slate-50 hover:border-slate-300 dark:border-white/[0.14] dark:bg-[#1d2536] dark:text-slate-100 dark:hover:bg-[#242e42] dark:hover:border-white/25"
+                      className="btn-dir btn-dir-light inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-line bg-white px-5 py-2.5 text-sm font-semibold text-brand-950 shadow-2xs hover:-translate-y-0.5 hover:shadow-sm active:scale-[0.98] dark:border-white/[0.14] dark:bg-[#1d2536] dark:text-slate-100"
                     >
                       Setup Guide
                     </Link>
@@ -282,8 +264,8 @@ export default function Home() {
             </div>
           </section>
 
-          {/* ━━━ FINAL CTA ━━━ */}
-          <TrialCallout />
+          {/* ━━━ SUPPORTED PRINTERS AUTO-SCROLL ABOVE FOOTER ━━━ */}
+          <SupportedPrinters />
         </div>
       </main>
 

@@ -21,6 +21,7 @@
 
 ## Canonical URLs
 - Home: https://printiva.co.in/
+- Print Automation Software: https://printiva.co.in/print-automation
 - Printing Software for Windows: https://printiva.co.in/printing-software
 - Xerox Shop Software: https://printiva.co.in/xerox-shop-software
 - Digital Printing Service: https://printiva.co.in/digital-printing-service

@@ -1,9 +1,10 @@
 "use server";
 
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getAppUrl } from "@/lib/env";
+import { resolveOriginFromHeaders } from "@/lib/env";
 import { ensureShopForUser } from "@/lib/ensure-shop";
 
 const credentialsSchema = z.object({
@@ -116,7 +117,7 @@ export async function signUpShopOwner(formData: FormData) {
   const client = await createSupabaseServerClient();
   if (!client) registerError("Authentication service is not configured yet.");
 
-  const appUrl = getAppUrl();
+  const appUrl = resolveOriginFromHeaders(await headers());
   const { data, error } = await client.auth.signUp({
     email: parsed.data.email,
     password: parsed.data.password,
@@ -171,8 +172,9 @@ export async function requestPasswordReset(formData: FormData) {
   const client = await createSupabaseServerClient();
   if (!client) redirect("/forgot-password?error=Authentication+service+not+configured.");
 
+  const appUrl = resolveOriginFromHeaders(await headers());
   const { error } = await client.auth.resetPasswordForEmail(parsed.data, {
-    redirectTo: `${getAppUrl()}/auth/callback?next=/reset-password`,
+    redirectTo: `${appUrl}/auth/callback?next=/reset-password`,
   });
 
   if (error) {

@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Inter, Instrument_Serif } from "next/font/google";
 import "./globals.css";
+import { DirectionalButtonController } from "@/components/directional-button-controller";
 import { JsonLd } from "@/components/json-ld";
 import { getAppUrl } from "@/lib/env";
 import {
@@ -117,6 +118,7 @@ export default function RootLayout({
     <html lang="en-IN" className={`${inter.variable} ${serif.variable}`} suppressHydrationWarning>
       <body className={inter.className}>
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+        <DirectionalButtonController />
         <JsonLd data={[organizationJsonLd(), websiteJsonLd()]} />
         {children}
       </body>

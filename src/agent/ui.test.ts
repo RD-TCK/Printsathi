@@ -869,4 +869,66 @@ describe("agent dashboard status", () => {
     const expandedHtml = elements.get("counterQueueList")?.innerHTML as string;
     expect(expandedHtml).toContain("#55");
   });
+
+  it("never renders Switch to Localhost option on counter queue connection errors", async () => {
+    const server = new AgentWebServer();
+    const html = (server as unknown as { getDashboardHtml(): string }).getDashboardHtml();
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+
+    const elements = new Map<string, Record<string, unknown>>();
+    elements.set("counterQueueCard", { style: { display: "block" } });
+    elements.set("counterQueueBadge", { innerText: "", style: {} });
+    elements.set("counterQueueList", { innerHTML: "" });
+
+    const context = vm.createContext({
+      document: {
+        getElementById: (id: string) => {
+          if (!elements.has(id)) elements.set(id, { style: {} });
+          return elements.get(id);
+        },
+      },
+      fetch: async (url: string) => {
+        if (url === "/api/counter-queue") {
+          return {
+            ok: true,
+            json: async () => ({
+              queue: [],
+              pendingCount: 0,
+              error: "This operation was aborted",
+              serverUrl: "https://www.printiva.co.in",
+            }),
+          };
+        }
+        if (url === "/api/status") {
+          return {
+            ok: true,
+            json: async () => ({
+              isPaired: true,
+              isConnected: true,
+              printers: [],
+              activeDispatches: [],
+              stats: { jobsProcessed: 0, jobsSubmitted: 0, jobsFailed: 0, totalPagesSubmitted: 0 },
+              recentLogs: [],
+              currentJob: null,
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      window: {},
+    });
+
+    new vm.Script(script!).runInContext(context);
+    await vm.runInContext("refreshCounterQueue()", context);
+
+    const errHtml = elements.get("counterQueueList")?.innerHTML as string;
+    expect(errHtml).toContain("Connection Notice");
+    expect(errHtml).toContain("Retry");
+    expect(errHtml).not.toContain("Localhost");
+    expect(errHtml).not.toContain("localhost:3000");
+    expect(errHtml).not.toContain("switchToLocal");
+  });
 });

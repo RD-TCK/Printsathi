@@ -42,7 +42,7 @@ export function SectionHeading({
 export function MarketingFooter() {
   return (
     <footer className="border-t border-line bg-[#fafaf8] text-ink relative dark:border-white/[0.09] dark:bg-[#111622] dark:text-slate-200">
-      <div className="mx-auto grid max-w-7xl gap-10 px-6 py-12 sm:py-14 sm:grid-cols-2 lg:grid-cols-[1.5fr_1fr_1fr] lg:px-8">
+      <div className="mx-auto grid max-w-7xl gap-10 px-6 py-12 sm:py-14 sm:grid-cols-2 lg:grid-cols-4 lg:px-8">
         <div>
           <Link href="/" className="group inline-flex items-center gap-2.5">
             <div className="relative flex items-center justify-center transition-transform group-hover:scale-105">
@@ -89,6 +89,24 @@ export function MarketingFooter() {
             </Link>
             <Link className="block transition-colors hover:text-brand-950 dark:hover:text-white" href="/track">
               Track Print Order
+            </Link>
+          </div>
+        </div>
+
+        <div>
+          <h2 className="text-xs font-semibold uppercase tracking-[0.16em] text-brand-700 dark:text-emerald-400">Blogs</h2>
+          <div className="mt-4 space-y-2.5 text-sm text-slate-600 dark:text-slate-400">
+            <Link className="block transition-colors hover:text-brand-950 dark:hover:text-white" href="/blog">
+              All blog guides
+            </Link>
+            <Link className="block transition-colors hover:text-brand-950 dark:hover:text-white" href="/blog/print-automation-software-india-guide">
+              Print automation guide
+            </Link>
+            <Link className="block transition-colors hover:text-brand-950 dark:hover:text-white" href="/blog/printing-software-for-print-shops-guide">
+              Printing software for shops
+            </Link>
+            <Link className="block transition-colors hover:text-brand-950 dark:hover:text-white" href="/blog/fix-windows-printer-offline-usb-sleep-guide">
+              Fix USB printer offline
             </Link>
           </div>
         </div>
@@ -196,27 +214,27 @@ export function FeatureGrid({ limit }: { limit?: number }) {
 /* ─── Trial callout ─── */
 export function TrialCallout() {
   return (
-    <section className="py-12 sm:py-16 px-5 sm:px-6 lg:px-8">
-      <div className="mx-auto max-w-7xl rounded-2xl bg-brand-950 p-6 sm:p-12 lg:p-14 text-white border border-emerald-900/60 dark:bg-[#182030] dark:bg-gradient-to-br dark:from-[#1f293d] dark:via-[#182030] dark:to-[#132220] dark:border-white/[0.12] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_22px_54px_-16px_rgba(0,0,0,0.58)] relative">
+    <section className="py-12 sm:py-16 px-4 sm:px-6 lg:px-8 font-sans">
+      <div className="mx-auto max-w-6xl rounded-2xl border border-emerald-200 bg-emerald-50 p-7 sm:p-11 lg:p-12 dark:border-emerald-500/25 dark:bg-[#142321]">
         <div className="flex flex-col gap-6 sm:gap-8 lg:flex-row lg:items-center lg:justify-between">
-          <div className="max-w-2xl">
-            <h2 className="text-2xl font-bold tracking-tight sm:text-4xl text-white">
-              Try Printiva on your counter printer.
+          <div className="max-w-xl">
+            <h2 className="font-sans text-2xl sm:text-3xl lg:text-4xl font-bold tracking-[-0.03em] text-brand-950 dark:text-white leading-[1.12]">
+              Put it on your shop PC today.
             </h2>
-            <p className="mt-2.5 sm:mt-3 text-sm sm:text-lg leading-relaxed text-slate-300 dark:text-slate-400">
-              Start a ₹100 7-day trial. Install the agent, print your QR sticker, and test live counter orders today.
+            <p className="mt-2.5 sm:mt-3 font-sans text-sm sm:text-base leading-relaxed text-slate-600 dark:text-slate-300">
+              Test live QR, WhatsApp, and UPI orders on your printer for ₹100 over 7 days.
             </p>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3 shrink-0 w-full lg:w-auto">
             <Button asChild size="lg" variant="primary" className="w-full sm:w-auto">
               <Link href="/register">
-                Start ₹100 for 7 Days Trial
+                Try 7 days for ₹100
               </Link>
             </Button>
             <Link
               href="/download"
-              className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/10 px-6 py-3 text-sm font-semibold text-white transition-all hover:bg-white/15 dark:border-white/[0.12] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
+              className="btn-dir btn-dir-light inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3 font-sans text-sm font-semibold text-brand-950 shadow-2xs hover:-translate-y-0.5 hover:shadow-sm active:scale-[0.985] dark:border-white/15 dark:bg-[#182230] dark:text-white"
             >
               Download Windows Agent
             </Link>

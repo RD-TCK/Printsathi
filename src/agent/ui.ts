@@ -1499,10 +1499,6 @@ export class AgentWebServer {
       }
     }
 
-    async function switchToLocal() {
-      await changeServerUrl('http://localhost:3000');
-    }
-
     async function changeServerUrl(targetUrl) {
       const url = targetUrl || prompt('Enter website server address (e.g. http://localhost:3000 or https://printiva.co.in):');
       if (!url) return;
@@ -2465,11 +2461,11 @@ export class AgentWebServer {
       if (!list) return;
 
       if (data && data.error) {
+        lastRenderedQueueHtml = null;
         list.innerHTML = [
-          '<div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:12px; font-size:12px; color:#92400e; line-height:1.5;">',
-            '<b>⚠️ Connection Notice:</b> ' + escapeHtml(data.error) + ' (Server: ' + escapeHtml(data.serverUrl || '') + ')<br/>',
-            '<span style="font-size:11px; color:#b45309;">If running locally, switch this agent to connect to http://localhost:3000:</span><br/>',
-            '<button type="button" class="btn-secondary" style="margin-top:6px; font-size:11px;" onclick="switchToLocal()">Switch to Localhost:3000</button>',
+          '<div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:12px; font-size:12px; color:#92400e; line-height:1.5; display:flex; align-items:center; justify-content:space-between; gap:12px;">',
+            '<div><b>⚠️ Connection Notice:</b> ' + escapeHtml(data.error) + '</div>',
+            '<button type="button" class="btn-secondary" style="font-size:11px; flex-shrink:0;" onclick="refreshCounterQueue()">Retry</button>',
           '</div>'
         ].join("");
         return;

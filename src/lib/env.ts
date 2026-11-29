@@ -60,11 +60,31 @@ export function getAgentDownloadUrl(): string {
 }
 
 export function getAppUrl(): string {
-  if (process.env.NEXT_PUBLIC_APP_URL && !process.env.NEXT_PUBLIC_APP_URL.includes("localhost")) {
-    return process.env.NEXT_PUBLIC_APP_URL.replace(/\/+$/, "");
+  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
+  const isLocalConfigured = Boolean(configured && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configured));
+
+  if (configured && !isLocalConfigured) {
+    return configured;
   }
   if (process.env.NODE_ENV === "production" || process.env.VERCEL) {
-    return process.env.NEXT_PUBLIC_APP_URL?.replace(/\/+$/, "") || "https://printiva.co.in";
+    return "https://www.printiva.co.in";
   }
-  return (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000").replace(/\/+$/, "");
+  return configured || "http://localhost:3000";
+}
+
+/**
+ * Resolves the active request origin (preferring forwarded host/proto behind Vercel/proxies)
+ * so auth redirects stay on the exact host the user initiated the request from.
+ */
+export function resolveOriginFromHeaders(headersList: { get(name: string): string | null }): string {
+  const rawHost = headersList.get("x-forwarded-host") || headersList.get("host");
+  const host = rawHost?.split(",")[0]?.trim();
+  if (!host || host.includes("0.0.0.0")) {
+    return getAppUrl();
+  }
+
+  const rawProto = headersList.get("x-forwarded-proto");
+  const isLocalHost = /^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(host);
+  const proto = rawProto?.split(",")[0]?.trim() || (isLocalHost ? "http" : "https");
+  return `${proto}://${host}`;
 }
