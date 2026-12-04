@@ -68,12 +68,11 @@ function getDocIncludedPagesMap(doc: CustomerDocument) {
   return map;
 }
 
-function getOptimizedPreviewUrl(url?: string, width = 360, page = 1) {
+function getOptimizedPreviewUrl(url?: string, width = 360) {
   if (!url) return "";
   if (url.startsWith("/api/customer/document-preview") || url.includes("/document-preview?")) {
     const sep = url.includes("?") ? "&" : "?";
-    const pagePart = page > 1 ? `&page=${Math.floor(page)}` : "";
-    return `${url}${sep}w=${width}${pagePart}`;
+    return `${url}${sep}w=${width}`;
   }
   return url;
 }
@@ -588,10 +587,10 @@ function SingleDocPreviewSection({
                       isIncluded && !isColor ? "border-slate-300 bg-slate-50" : "border-slate-200/90",
                     )}
                   >
-                    {doc?.previewUrl ? (
+                    {doc?.previewUrl && (pageNum === 1 || totalPagesInDoc === 1 || doc.isImage) ? (
                       <LazyPreviewImage
-                        src={getOptimizedPreviewUrl(doc.previewUrl, 380, pageNum)}
-                        alt={`Preview for ${doc.filename} page ${pageNum}`}
+                        src={getOptimizedPreviewUrl(doc.previewUrl, 380)}
+                        alt={`Preview for ${doc.filename}`}
                         isImage={doc.isImage}
                         className={cn(
                           "max-h-full max-w-full object-contain rounded-xs transition-all",
@@ -1321,10 +1320,10 @@ export function PrintPreviewStep({
                       isIncluded ? "border-emerald-500 ring-2 ring-emerald-500/20" : "border-slate-300 opacity-60",
                     )}
                   >
-                    {targetDoc?.previewUrl ? (
+                    {targetDoc?.previewUrl && (fullscreenTarget.pageNum === 1 || targetTotalPages === 1 || targetDoc.isImage) ? (
                       <LazyPreviewImage
-                        src={getOptimizedPreviewUrl(targetDoc.previewUrl, 1400, fullscreenTarget.pageNum)}
-                        alt={`Enlarged document preview page ${fullscreenTarget.pageNum}`}
+                        src={getOptimizedPreviewUrl(targetDoc.previewUrl, 1400)}
+                        alt="Enlarged document preview"
                         isImage={targetDoc?.isImage}
                         className={cn(
                           "max-h-full max-w-full object-contain rounded-md shadow-sm transition-all",
