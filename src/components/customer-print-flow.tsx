@@ -44,7 +44,15 @@ import {
 import dynamic from "next/dynamic";
 import type { PublicShop, PublicPricingRule } from "@/lib/shops/public-lookup";
 import { type PrintRange, validateRanges } from "@/lib/customer-print";
+import Link from "next/link";
 import { calculatePricing, type PricingRule } from "@/lib/pricing-engine";
+import { ReprintOrderButton } from "@/components/reprint-order-button";
+import {
+  downloadOrPrintGstReceipt,
+  getStoredCustomerPhone,
+  sanitizeCustomerPhone,
+  saveStoredCustomerPhone,
+} from "@/lib/customer-receipt";
 import type { LayoutTemplate } from "@/components/multi-image-page-modal";
 
 const ImageCropperModal = dynamic(() => import("@/components/image-cropper-modal").then((m) => m.ImageCropperModal), {
@@ -535,8 +543,21 @@ export function CustomerPrintFlow({
           blackAndWhitePages: instant.blackAndWhitePages,
         };
       } catch {
-        return null;
+        // fallback below
       }
+    }
+    if (isPaidOnMount && initialDraftOrder) {
+      const amt = Number(initialDraftOrder.totalAmount || 0);
+      const pgs = Number(initialDraftOrder.totalPages || initialDocs.reduce((s, d) => s + (d.pageCount || 1), 0) || 1);
+      return {
+        total: amt,
+        subtotal: amt,
+        platformFee: 0,
+        currency: "INR",
+        totalPages: pgs,
+        colorPages: Number(initialDraftOrder.colorPages || 0),
+        blackAndWhitePages: Number(initialDraftOrder.blackAndWhitePages || pgs),
+      };
     }
     return null;
   });
@@ -582,6 +603,27 @@ export function CustomerPrintFlow({
     }
   }, [rawTokensSnapshot, nowSnapshot]);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const customerPhone = useSyncExternalStore(
+    (cb) => {
+      if (typeof window === "undefined") return () => {};
+      window.addEventListener("storage", cb);
+      window.addEventListener("printiva_phone_changed", cb);
+      return () => {
+        window.removeEventListener("storage", cb);
+        window.removeEventListener("printiva_phone_changed", cb);
+      };
+    },
+    getStoredCustomerPhone,
+    () => "",
+  );
+
+  const handleCustomerPhoneChange = useCallback((raw: string) => {
+    const clean = sanitizeCustomerPhone(raw);
+    saveStoredCustomerPhone(clean);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("printiva_phone_changed"));
+    }
+  }, []);
 
   function restoreSavedToken(token: StoredToken) {
     setTokenDetails({
@@ -593,7 +635,10 @@ export function CustomerPrintFlow({
       blackAndWhitePages: token.blackAndWhitePages,
       expiresAt: token.expiresAt,
     });
-    setOrderId(token.orderId || token.publicOrderId);
+    const isUuid =
+      typeof token.orderId === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token.orderId);
+    setOrderId(isUuid ? token.orderId! : null);
     setAccessToken(token.accessToken || "");
     setDocuments(
       (token.documentNames || []).map((name, i) => ({
@@ -891,7 +936,37 @@ export function CustomerPrintFlow({
             setStep(4);
             return;
           } else {
-            // Already submitted/paid online order
+            // Already submitted/paid online order — reconstruct estimate before entering step 3
+            let computed: Estimate | null = null;
+            if (pricingRules.length > 0 && docs.length > 0) {
+              try {
+                const instant = calculatePricing(docs.flatMap((d) => d.ranges), pricingRules, "customer_fee");
+                computed = {
+                  total: instant.total,
+                  subtotal: instant.subtotal,
+                  platformFee: instant.platformFee,
+                  currency: "INR",
+                  totalPages: instant.totalPages,
+                  colorPages: instant.colorPages,
+                  blackAndWhitePages: instant.blackAndWhitePages,
+                };
+              } catch {}
+            }
+            const fallbackAmt = Number(data.totalAmount || 0);
+            const fallbackPages = Number(data.totalPages || docs.reduce((s, d) => s + (d.pageCount || 1), 0) || 1);
+            setEstimate(
+              computed && (computed.total > 0 || fallbackAmt === 0)
+                ? computed
+                : {
+                    total: fallbackAmt,
+                    subtotal: fallbackAmt,
+                    platformFee: 0,
+                    currency: "INR",
+                    totalPages: fallbackPages,
+                    colorPages: Number(data.colorPages || 0),
+                    blackAndWhitePages: Number(data.blackAndWhitePages || fallbackPages),
+                  },
+            );
             setStep(3);
             return;
           }
@@ -1733,6 +1808,9 @@ export function CustomerPrintFlow({
             busy={busy}
             uploadStatus={uploadStatus}
             estimate={estimate}
+            pricingRules={pricingRules}
+            customerPhone={customerPhone}
+            onCustomerPhoneChange={handleCustomerPhoneChange}
 
             onOpenCropper={(docIndex) => {
               const target = documents[docIndex];
@@ -1762,6 +1840,7 @@ export function CustomerPrintFlow({
           activeDocument={activeDocument}
           setActiveDocument={setActiveDocument}
           estimate={estimate}
+          pricingRules={pricingRules}
           busy={busy}
           onBackToConfigure={() => setStep(1)}
           onProceedToPay={handleProceedToPay}
@@ -1780,21 +1859,23 @@ export function CustomerPrintFlow({
           identifier={identifier}
           estimate={estimate}
           documents={documents}
+          customerPhone={customerPhone}
           onReset={resetOrder}
         />
       ) : null}
 
       {/* Stage 4: Counter Token Queue */}
-      {step === 4 && orderId ? (
+      {step === 4 && (orderId || tokenDetails) ? (
         <CounterTokenStep
           tokenDetails={tokenDetails}
           setTokenDetails={setTokenDetails}
           shop={shop}
-          orderId={orderId}
+          orderId={orderId || ""}
           accessToken={accessToken}
           documents={documents}
           estimate={estimate}
           setEstimate={setEstimate}
+          customerPhone={customerPhone}
           onReset={resetOrder}
           onBackToConfigure={() => setStep(1)}
         />
@@ -2269,16 +2350,28 @@ function UploadStep({
   );
 }
 
-function getOptimizedPreviewUrl(url?: string, width = 360) {
+function getOptimizedPreviewUrl(url?: string, width = 360, page = 1) {
   if (!url) return "";
   if (url.startsWith("/api/customer/document-preview") || url.includes("/document-preview?")) {
     const sep = url.includes("?") ? "&" : "?";
-    return `${url}${sep}w=${width}`;
+    const pagePart = page > 1 ? `&page=${Math.floor(page)}` : "";
+    return `${url}${sep}w=${width}${pagePart}`;
   }
   return url;
 }
 
-function LazyPreviewImage({
+function LazyPreviewImage(props: {
+  src?: string;
+  alt: string;
+  className?: string;
+  style?: React.CSSProperties;
+  fallback?: React.ReactNode;
+  isImage?: boolean;
+}) {
+  return <LazyPreviewImageInner key={props.src || "empty"} {...props} />;
+}
+
+function LazyPreviewImageInner({
   src,
   alt,
   className,
@@ -2408,6 +2501,12 @@ function LargeSheetPreviewCarousel({
   const cardRefs = useRef<(HTMLDivElement | null)[]>([]);
   const isScrollingByCode = useRef(false);
   const scrollTimer = useRef<NodeJS.Timeout | null>(null);
+  const [previewPages, setPreviewPages] = useState<Record<string, number>>({});
+
+  const setDocPreviewPage = useCallback((docKey: string, nextPage: number, maxPage: number) => {
+    const clamped = Math.max(1, Math.min(maxPage, nextPage));
+    setPreviewPages((prev) => ({ ...prev, [docKey]: clamped }));
+  }, []);
 
   // Sync scroll position to active document when activeDocument changes
   useEffect(() => {
@@ -2467,12 +2566,15 @@ function LargeSheetPreviewCarousel({
         {documents.map((doc, idx) => {
           const isActive = activeDocument === idx;
           const isColor = doc.ranges[0]?.colorMode === "color";
+          const docKey = doc.id || String(idx);
+          const totalDocPages = Math.max(1, doc.pageCount || 1);
+          const currentPreviewPage = Math.max(1, Math.min(totalDocPages, previewPages[docKey] || 1));
           const docPreviewUrl =
             doc.previewUrl ||
             (orderId && accessToken
               ? `/api/customer/document-preview?documentId=${doc.id}&orderId=${orderId}&token=${accessToken}`
               : "");
-          const thumbUrl = getOptimizedPreviewUrl(docPreviewUrl, 800);
+          const thumbUrl = getOptimizedPreviewUrl(docPreviewUrl, 800, currentPreviewPage);
 
           return (
             <div
@@ -2482,7 +2584,7 @@ function LargeSheetPreviewCarousel({
               }}
               onClick={() => {
                 if (isActive) {
-                  onOpenFullscreen(idx, 1);
+                  onOpenFullscreen(idx, currentPreviewPage);
                 } else {
                   setActiveDocument(idx);
                 }
@@ -2563,28 +2665,84 @@ function LargeSheetPreviewCarousel({
         })}
       </div>
 
-      {/* Dark Pill Indicator underneath sheet (e.g. 1/2 •) */}
-      <div className="flex items-center justify-center gap-1.5 pt-2 pb-0.5">
-        <span className="rounded-full bg-neutral-900 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-xs">
-          {activeDocument + 1}/{documents.length}
-        </span>
-        {documents.length > 1 && (
-          <div className="flex items-center gap-1.5 pl-0.5">
-            {documents.map((_, dotIdx) => (
-              <button
-                key={dotIdx}
-                type="button"
-                onClick={() => setActiveDocument(dotIdx)}
-                className={cn(
-                  "size-1.5 rounded-full transition-all duration-200 cursor-pointer",
-                  dotIdx === activeDocument ? "bg-neutral-800 scale-125" : "bg-slate-300 hover:bg-slate-400"
-                )}
-                aria-label={`Go to document ${dotIdx + 1}`}
-              />
-            ))}
+      {/* Dark Pill Indicator underneath sheet (e.g. 1/2 •) & Multi-page Switcher */}
+      {(() => {
+        const activeDoc = documents[activeDocument];
+        const activeDocKey = activeDoc ? activeDoc.id || String(activeDocument) : "";
+        const activeTotalPages = activeDoc ? Math.max(1, activeDoc.pageCount || 1) : 1;
+        const activePage = Math.max(1, Math.min(activeTotalPages, previewPages[activeDocKey] || 1));
+        return (
+          <div className="flex flex-col items-center justify-center gap-2 pt-2 pb-0.5">
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <span className="rounded-full bg-neutral-900 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-xs">
+                Doc {activeDocument + 1}/{documents.length}
+              </span>
+              {documents.length > 1 && (
+                <div className="flex items-center gap-1.5 pl-0.5">
+                  {documents.map((_, dotIdx) => (
+                    <button
+                      key={dotIdx}
+                      type="button"
+                      onClick={() => setActiveDocument(dotIdx)}
+                      className={cn(
+                        "size-1.5 rounded-full transition-all duration-200 cursor-pointer",
+                        dotIdx === activeDocument ? "bg-neutral-800 scale-125" : "bg-slate-300 hover:bg-slate-400"
+                      )}
+                      aria-label={`Go to document ${dotIdx + 1}`}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {activeDoc && activeTotalPages > 1 && (
+                <div className="flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 shadow-2xs">
+                  <button
+                    type="button"
+                    disabled={activePage <= 1}
+                    onClick={() => setDocPreviewPage(activeDocKey, activePage - 1, activeTotalPages)}
+                    className="flex size-5 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
+                    aria-label="Previous preview page"
+                  >
+                    <ChevronLeft className="size-3.5" />
+                  </button>
+                  <span className="px-1 text-[11px] font-bold text-slate-700 tabular-nums">
+                    Page {activePage} / {activeTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={activePage >= activeTotalPages}
+                    onClick={() => setDocPreviewPage(activeDocKey, activePage + 1, activeTotalPages)}
+                    className="flex size-5 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100 disabled:opacity-30 cursor-pointer"
+                    aria-label="Next preview page"
+                  >
+                    <ChevronRight className="size-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {activeDoc && activeTotalPages > 1 && activeTotalPages <= 24 && (
+              <div className="flex max-w-full items-center gap-1 overflow-x-auto px-3 py-0.5 no-scrollbar">
+                {Array.from({ length: activeTotalPages }, (_, pIdx) => pIdx + 1).map((pg) => (
+                  <button
+                    key={pg}
+                    type="button"
+                    onClick={() => setDocPreviewPage(activeDocKey, pg, activeTotalPages)}
+                    className={cn(
+                      "min-w-[26px] rounded-md px-1.5 py-0.5 text-[10px] font-bold transition cursor-pointer shrink-0",
+                      pg === activePage
+                        ? "bg-emerald-600 text-white shadow-2xs"
+                        : "bg-white border border-slate-200 text-slate-600 hover:border-emerald-300",
+                    )}
+                  >
+                    {pg}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        );
+      })()}
     </div>
   );
 }
@@ -2615,6 +2773,9 @@ function ConfigureAndCropStep({
   onProceedToCounterToken,
   onOpenPriceChart,
   onBack,
+  pricingRules = [],
+  customerPhone = "",
+  onCustomerPhoneChange,
 }: {
   shop: PublicShop;
   documents: CustomerDocument[];
@@ -2641,6 +2802,9 @@ function ConfigureAndCropStep({
   onProceedToCounterToken?: () => void;
   onOpenPriceChart?: () => void;
   onBack?: () => void;
+  pricingRules?: PricingRule[];
+  customerPhone?: string;
+  onCustomerPhoneChange?: (val: string) => void;
 }) {
   const rangeError = validateRanges(current.ranges, current.pageCount);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -2664,8 +2828,37 @@ function ConfigureAndCropStep({
     return sum + docPages;
   }, 0);
 
-  const displayTotalAmount =
-    estimate && estimate.total > 0 ? estimate.total.toFixed(2) : (fallbackTotalPages * 5).toFixed(2);
+  const supportedPaperSizes = useMemo(() => {
+    const activeSizes = new Set(
+      (pricingRules || [])
+        .filter((r) => r.is_active !== false && Number(r.price_per_page) > 0)
+        .map((r) => String(r.paper_size || "").toLowerCase())
+        .filter(Boolean),
+    );
+    return activeSizes.size > 0 ? activeSizes : new Set(["a4"]);
+  }, [pricingRules]);
+
+  const localFallbackEstimate = useMemo<Estimate | null>(() => {
+    if (estimate || !pricingRules || pricingRules.length === 0 || documents.length === 0) return null;
+    try {
+      const instant = calculatePricing(documents.flatMap((d) => d.ranges), pricingRules, "customer_fee");
+      return {
+        total: instant.total,
+        subtotal: instant.subtotal,
+        platformFee: instant.platformFee,
+        currency: "INR",
+        totalPages: instant.totalPages,
+        colorPages: instant.colorPages,
+        blackAndWhitePages: instant.blackAndWhitePages,
+      };
+    } catch {
+      return null;
+    }
+  }, [estimate, pricingRules, documents]);
+
+  const effectiveEstimate = estimate ?? localFallbackEstimate;
+  const stickyTotalPages = effectiveEstimate ? effectiveEstimate.totalPages : fallbackTotalPages;
+  const displayTotalAmount = (effectiveEstimate ? effectiveEstimate.total : fallbackTotalPages * 5).toFixed(2);
 
   const requestsColorMode = documents.some((doc) => doc.ranges.some((r) => r.colorMode === "color"));
   const colorPrinterUnavailable = requestsColorMode && shop.color_printer_status !== "ready";
@@ -2830,9 +3023,9 @@ function ConfigureAndCropStep({
       {/* 1. Document Configuration Card (Below Preview) */}
       <Card className="p-3 sm:p-6 border-slate-200/80 bg-white shadow-lg shadow-slate-900/5 rounded-2xl sm:rounded-3xl">
 
-        {/* MULTIPLE PHOTOS ON SAME PAGE FEATURE (DESKTOP/TABLET ONLY - HIDDEN ON MOBILE) */}
+        {/* MULTIPLE PHOTOS ON SAME PAGE FEATURE */}
         {hasAnyImages && (
-          <div className="hidden md:block mt-4 rounded-2xl border border-emerald-300/80 bg-gradient-to-br from-emerald-50/90 via-teal-50/40 to-emerald-50/70 p-4 sm:p-5 shadow-xs space-y-3.5">
+          <div className="mt-4 rounded-2xl border border-emerald-300/80 bg-gradient-to-br from-emerald-50/90 via-teal-50/40 to-emerald-50/70 p-4 sm:p-5 shadow-xs space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <div className="flex size-8 sm:size-9 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-xs">
@@ -3320,35 +3513,57 @@ function ConfigureAndCropStep({
                 )}
 
                 {/* 4. Tactile Paper Size Chips */}
-                <div>
-                  <label className="text-xs font-bold text-slate-700 block mb-1.5">Paper Size</label>
-                  <div className="grid grid-cols-4 gap-2">
-                    {[
-                      { id: "a4", label: "A4", sub: "Standard" },
-                      { id: "a3", label: "A3", sub: "Large" },
-                      { id: "letter", label: "Letter", sub: "8.5x11" },
-                      { id: "legal", label: "Legal", sub: "8.5x14" },
-                    ].map((ps) => {
-                      const active = range.paperSize === ps.id;
-                      return (
-                        <button
-                          key={ps.id}
-                          type="button"
-                          onClick={() => updateRange(index, "paperSize", ps.id)}
-                          className={cn(
-                            "rounded-xl border py-2 px-1 text-center transition-all cursor-pointer select-none",
-                            active
-                              ? "border-slate-800 bg-slate-900 text-white font-bold shadow-xs"
-                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50",
-                          )}
-                        >
-                          <p className="text-xs font-bold">{ps.label}</p>
-                          <p className={cn("text-[9px]", active ? "text-slate-300" : "text-slate-400")}>{ps.sub}</p>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                {(() => {
+                  const allPaperSizes = [
+                    { id: "a4", label: "A4", sub: "Standard" },
+                    { id: "a3", label: "A3", sub: "Large" },
+                    { id: "letter", label: "Letter", sub: "8.5x11" },
+                    { id: "legal", label: "Legal", sub: "8.5x14" },
+                  ];
+                  const visibleSizes = allPaperSizes.filter(
+                    (ps) => supportedPaperSizes.has(ps.id) || range.paperSize === ps.id,
+                  );
+                  const gridColsClass =
+                    visibleSizes.length <= 1
+                      ? "grid-cols-1 max-w-[160px]"
+                      : visibleSizes.length === 2
+                        ? "grid-cols-2 max-w-[280px]"
+                        : visibleSizes.length === 3
+                          ? "grid-cols-3"
+                          : "grid-cols-4";
+                  return (
+                    <div>
+                      <label className="text-xs font-bold text-slate-700 block mb-1.5">Paper Size</label>
+                      <div className={cn("grid gap-2", gridColsClass)}>
+                        {visibleSizes.map((ps) => {
+                          const supported = supportedPaperSizes.has(ps.id);
+                          const active = range.paperSize === ps.id;
+                          return (
+                            <button
+                              key={ps.id}
+                              type="button"
+                              disabled={!supported}
+                              onClick={() => supported && updateRange(index, "paperSize", ps.id)}
+                              className={cn(
+                                "rounded-xl border py-2 px-1 text-center transition-all select-none",
+                                !supported
+                                  ? "border-slate-200 bg-slate-100 text-slate-400 opacity-50 cursor-not-allowed"
+                                  : active
+                                    ? "border-slate-800 bg-slate-900 text-white font-bold shadow-xs cursor-pointer"
+                                    : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer",
+                              )}
+                            >
+                              <p className="text-xs font-bold">{ps.label}</p>
+                              <p className={cn("text-[9px]", active ? "text-slate-300" : "text-slate-400")}>
+                                {supported ? ps.sub : "Not priced"}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Range Calculation Breakdown Footer */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs">
@@ -3435,6 +3650,28 @@ function ConfigureAndCropStep({
           )}
         </div>
       </Card>
+
+      {/* Optional Customer Contact for Receipt */}
+      {onCustomerPhoneChange && (
+        <div className="rounded-2xl border border-slate-200/80 bg-white px-4 py-3 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
+            <label htmlFor="customer-phone-input" className="text-xs font-bold text-slate-800 block">
+              Mobile / WhatsApp Number (Optional)
+            </label>
+            <span className="text-[11px] text-slate-500">Printed on your digital GST receipt &amp; counter slip</span>
+          </div>
+          <input
+            id="customer-phone-input"
+            type="tel"
+            inputMode="tel"
+            maxLength={20}
+            value={customerPhone}
+            onChange={(e) => onCustomerPhoneChange(e.target.value)}
+            placeholder="+91 98765 43210"
+            className="w-full sm:w-52 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-none"
+          />
+        </div>
+      )}
 
       {/* Primary Action Buttons (Generate Token & Pay Online) */}
       <div className="pt-2 space-y-2.5">
@@ -3527,7 +3764,7 @@ function ConfigureAndCropStep({
         <div className="flex items-center gap-2">
           <div className="min-w-0 shrink-0 pr-1">
             <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
-              {fallbackTotalPages} {fallbackTotalPages === 1 ? "Page" : "Pages"}
+              {stickyTotalPages} {stickyTotalPages === 1 ? "Page" : "Pages"}
             </p>
             <p className="text-sm font-black text-emerald-800 font-mono">₹{displayTotalAmount}</p>
           </div>
@@ -3620,9 +3857,6 @@ function ConfigureAndCropStep({
             (orderId && accessToken
               ? `/api/customer/document-preview?documentId=${targetDoc.id}&orderId=${orderId}&token=${accessToken}`
               : "");
-          const targetIsImage =
-            isRealImageDoc(targetDoc) ||
-            Boolean(targetDoc?.isCombinedSheet || targetDoc?.filename?.startsWith("multi-photo-sheet-"));
           const config = targetIncludedMap.get(fullscreenTarget.pageNum);
           const isColor = config?.colorMode === "color";
           const isDuplex = config?.sideMode === "double_sided";
@@ -3658,10 +3892,10 @@ function ConfigureAndCropStep({
 
               <div className="relative flex flex-1 items-center justify-center overflow-auto p-4 select-none bg-slate-100/90">
                 <div className="relative flex max-h-[80vh] w-auto max-w-[90vw] items-center justify-center rounded-2xl bg-white p-2 shadow-2xl border border-slate-800/10">
-                  {targetDocPreviewUrl && (fullscreenTarget.pageNum === 1 || targetTotalPages === 1 || targetIsImage) ? (
+                  {targetDocPreviewUrl ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
-                      src={getOptimizedPreviewUrl(targetDocPreviewUrl, 1400)}
+                      src={getOptimizedPreviewUrl(targetDocPreviewUrl, 1400, fullscreenTarget.pageNum)}
                       alt={`Page ${fullscreenTarget.pageNum}`}
                       className="max-h-[75vh] w-auto max-w-full object-contain rounded-lg"
                       style={isColor ? undefined : { filter: "grayscale(100%) contrast(1.1) brightness(0.96)" }}
@@ -3871,6 +4105,7 @@ function CounterTokenStep({
   documents,
   estimate,
   setEstimate,
+  customerPhone = "",
   onReset,
   onBackToConfigure,
 }: {
@@ -3882,6 +4117,7 @@ function CounterTokenStep({
   documents: CustomerDocument[];
   estimate?: Estimate | null;
   setEstimate?: (est: Estimate) => void;
+  customerPhone?: string;
   onReset: () => void;
   onBackToConfigure?: () => void;
 }) {
@@ -3895,7 +4131,7 @@ function CounterTokenStep({
       : 3600;
   });
   const [orderStatus, setOrderStatus] = useState<string>("awaiting_payment");
-  const [jobStatuses, setJobStatuses] = useState<Array<{ id: string; status: string }>>([]);
+  const [jobStatuses, setJobStatuses] = useState<Array<{ id: string; status: string; failureReason?: string | null }>>([]);
   const [copied, setCopied] = useState(false);
 
   // Execute submission and animate milestones smoothly
@@ -3944,6 +4180,7 @@ function CounterTokenStep({
         body: JSON.stringify({
           shopIdentifier: shop.public_id,
           accessToken,
+          customerPhone: customerPhone || undefined,
           configurations: documents.map(({ id, ranges }) => ({ orderId, documentId: id, ranges })),
         }),
       });
@@ -4011,11 +4248,14 @@ function CounterTokenStep({
       const msg = err instanceof Error ? err.message : "Could not assign counter token. Please try again.";
       setSubmissionError(msg);
     }
-  }, [orderId, accessToken, shop.public_id, shop.name, documents, setEstimate, setTokenDetails]);
+  }, [orderId, accessToken, shop.public_id, shop.name, documents, customerPhone, setEstimate, setTokenDetails]);
 
   useEffect(() => {
     if (tokenDetails) return;
-    void executeSubmission();
+    const timer = setTimeout(() => {
+      void executeSubmission();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [tokenDetails, executeSubmission]);
 
   useEffect(() => {
@@ -4028,17 +4268,24 @@ function CounterTokenStep({
 
   const isCompleted =
     orderStatus === "completed" || (jobStatuses.length > 0 && jobStatuses.every((j) => j.status === "completed"));
-  const isPrinting = orderStatus === "paid" || orderStatus === "printing" || orderStatus === "partially_printed";
+  const isCancelled = orderStatus === "cancelled";
+  const isFailed =
+    orderStatus === "failed" ||
+    (!isCompleted && !isCancelled && jobStatuses.length > 0 && jobStatuses.every((j) => j.status === "failed"));
+  const isPrinting =
+    !isCancelled &&
+    !isFailed &&
+    (orderStatus === "paid" || orderStatus === "printing" || orderStatus === "partially_printed");
+  const firstFailureReason = jobStatuses.find((j) => j.failureReason)?.failureReason || null;
 
   // Auto scroll up to ensure token card is fully in view
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
-  // Live countdown timer for 1-hour validity (stops when printed/completed)
+  // Live countdown timer for 1-hour validity (stops when printed/completed/cancelled/failed)
   useEffect(() => {
-    if (!tokenDetails || isCompleted) {
-      if (isCompleted) setRemainingSeconds(0);
+    if (!tokenDetails || isCompleted || isCancelled || isFailed) {
       return;
     }
     const timer = setInterval(() => {
@@ -4046,11 +4293,12 @@ function CounterTokenStep({
       setRemainingSeconds(remaining);
     }, 1000);
     return () => clearInterval(timer);
-  }, [tokenDetails, isCompleted]);
+  }, [tokenDetails, isCompleted, isCancelled, isFailed]);
 
-  // Real-time status polling (pauses when backgrounded)
+  // Real-time status polling (pauses when backgrounded; skips legacy restored tokens without UUID)
   useEffect(() => {
-    if (!tokenDetails) return;
+    const isUuidOrder = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
+    if (!tokenDetails || !isUuidOrder) return;
     const controller = new AbortController();
     const refresh = async () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
@@ -4206,6 +4454,10 @@ function CounterTokenStep({
                 <CheckCircle2 className="size-3.5 text-emerald-600" />
                 <span className="font-bold text-emerald-800">Job Finished</span>
               </>
+            ) : isCancelled ? (
+              <span className="font-bold text-rose-700">Order Cancelled</span>
+            ) : isFailed ? (
+              <span className="font-bold text-rose-700">Print Issue</span>
             ) : (
               <>
                 <Clock3 className="size-3.5 text-emerald-600" />
@@ -4219,6 +4471,10 @@ function CounterTokenStep({
                 <CheckCircle2 className="size-5 text-emerald-600 inline" />
                 <span>Printed</span>
               </span>
+            ) : isCancelled ? (
+              <span className="font-mono text-xl sm:text-2xl font-black text-rose-700">Cancelled</span>
+            ) : isFailed ? (
+              <span className="font-mono text-xl sm:text-2xl font-black text-rose-700">Failed</span>
             ) : (
               <>
                 <span
@@ -4236,9 +4492,13 @@ function CounterTokenStep({
           <p className="mt-1 text-[11px] text-slate-500 leading-snug">
             {isCompleted
               ? "All pages have been physically printed. Collect your printout at the counter."
-              : isExpired
-                ? "Token expired. Please submit a new request."
-                : "Show token to the shopkeeper before expiry."}
+              : isCancelled
+                ? "This counter order was cancelled by the shop or timed out."
+                : isFailed
+                  ? firstFailureReason || "Printer encountered an error. Check with the counter."
+                  : isExpired
+                    ? "Token expired. Please submit a new request."
+                    : "Show token to the shopkeeper before expiry."}
           </p>
         </div>
 
@@ -4250,6 +4510,10 @@ function CounterTokenStep({
               <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-emerald-700">
                 <CheckCircle2 className="size-4 shrink-0" /> Printed &amp; Ready!
               </span>
+            ) : isCancelled ? (
+              <span className="text-xs sm:text-sm font-bold text-rose-700">Cancelled at Counter</span>
+            ) : isFailed ? (
+              <span className="text-xs sm:text-sm font-bold text-rose-700">Print Failed</span>
             ) : isPrinting ? (
               <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-emerald-600">
                 <LoaderCircle className="size-4 animate-spin shrink-0" /> Approved! Printing now...
@@ -4266,9 +4530,13 @@ function CounterTokenStep({
           <p className="mt-1 text-[11px] text-slate-500 leading-snug">
             {isCompleted
               ? "Ready! Collect printed sheets from counter."
-              : isPrinting
-                ? "Shop owner approved token; printing in progress."
-                : `Shopkeeper will verify Token #${tokenDetails.tokenNumber} & print.`}
+              : isCancelled
+                ? "You can start a fresh print order anytime."
+                : isFailed
+                  ? firstFailureReason || "Ask the shopkeeper to retry or start a 1-click reprint."
+                  : isPrinting
+                    ? "Shop owner approved token; printing in progress."
+                    : `Shopkeeper will verify Token #${tokenDetails.tokenNumber} & print.`}
           </p>
         </div>
       </div>
@@ -4291,12 +4559,46 @@ function CounterTokenStep({
         </div>
       </div>
 
-      {/* Reset / New Order Button */}
-      <div className="mt-4 sm:mt-6">
+      {/* Actions: Track, Receipt, Reprint & New Order */}
+      <div className="mt-4 sm:mt-6 flex flex-wrap items-center gap-2.5">
+        <Link
+          href={`/track?id=${encodeURIComponent(tokenDetails.publicOrderId)}`}
+          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-slate-800 transition"
+        >
+          <ExternalLink className="size-3.5" />
+          <span>Track Order</span>
+        </Link>
+        <button
+          type="button"
+          onClick={() =>
+            downloadOrPrintGstReceipt({
+              publicOrderId: tokenDetails.publicOrderId,
+              shopName: shop.name,
+              paymentMode: "counter",
+              tokenNumber: tokenDetails.tokenNumber,
+              paymentStatus: isCompleted || isPrinting ? "Paid at Counter" : "Pay at Counter",
+              customerPhone: customerPhone || undefined,
+              totalAmount: tokenDetails.totalAmount,
+              subtotal: estimate?.subtotal ?? null,
+              platformFee: estimate?.platformFee ?? null,
+              totalPages: tokenDetails.totalPages,
+              colorPages: tokenDetails.colorPages,
+              blackAndWhitePages: tokenDetails.blackAndWhitePages,
+              documents: documents.map((d) => ({ filename: d.filename, pageCount: d.pageCount })),
+            })
+          }
+          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 shadow-xs hover:bg-slate-50 hover:border-emerald-400 transition cursor-pointer"
+        >
+          <FileText className="size-3.5 text-emerald-600" />
+          <span>GST Receipt</span>
+        </button>
+        {/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId) && accessToken ? (
+          <ReprintOrderButton orderId={orderId} publicOrderId={tokenDetails.publicOrderId} accessToken={accessToken} />
+        ) : null}
         <button
           type="button"
           onClick={onReset}
-          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs font-bold text-slate-700 shadow-xs hover:bg-slate-50 hover:border-emerald-500 transition active:scale-95 cursor-pointer"
+          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 shadow-xs hover:bg-slate-50 hover:border-emerald-500 transition active:scale-95 cursor-pointer"
         >
           <RotateCcw className="size-3.5" />
           Print Another Document
@@ -4369,6 +4671,7 @@ function PaymentStep({
   identifier,
   estimate,
   documents,
+  customerPhone = "",
   onReset,
 }: {
   orderId: string;
@@ -4377,6 +4680,7 @@ function PaymentStep({
   identifier: string;
   estimate: Estimate;
   documents: CustomerDocument[];
+  customerPhone?: string;
   onReset: () => void;
 }) {
   const [paymentStatus, setPaymentStatus] = useState<
@@ -4442,6 +4746,7 @@ function PaymentStep({
           orderId,
           shopIdentifier: identifier,
           accessToken,
+          customerPhone: customerPhone || undefined,
           paymentMode: "razorpay",
         }),
       });
@@ -4586,7 +4891,7 @@ function PaymentStep({
       }
       setErrorMessage(msg);
     }
-  }, [orderId, identifier, accessToken, estimate.total, shop.name]);
+  }, [orderId, identifier, accessToken, estimate.total, shop.name, customerPhone]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -4650,7 +4955,45 @@ function PaymentStep({
             </p>
           ))}
         </div>
-        <div className="mt-6 flex flex-wrap items-center gap-3">
+        <div className="mt-6 flex flex-wrap items-center gap-2.5">
+          <Link
+            href={`/track?id=${encodeURIComponent(verifiedDetails?.publicOrderId || orderId)}`}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-slate-800 transition"
+          >
+            <ExternalLink className="size-3.5" />
+            <span>Track Live</span>
+          </Link>
+          <button
+            type="button"
+            onClick={() =>
+              downloadOrPrintGstReceipt({
+                publicOrderId: verifiedDetails?.publicOrderId || orderId.slice(0, 8),
+                shopName: shop.name,
+                paymentMode: "online",
+                paymentTxnId: verifiedDetails?.paymentId,
+                paymentStatus: "Verified",
+                customerPhone: customerPhone || undefined,
+                totalAmount: estimate.total,
+                subtotal: estimate.subtotal ?? null,
+                platformFee: estimate.platformFee ?? null,
+                totalPages: estimate.totalPages,
+                colorPages: estimate.colorPages,
+                blackAndWhitePages: estimate.blackAndWhitePages,
+                documents: documents.map((d) => ({ filename: d.filename, pageCount: d.pageCount })),
+              })
+            }
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-white px-3.5 py-2.5 text-xs font-bold text-emerald-800 shadow-xs hover:bg-emerald-50 transition cursor-pointer"
+          >
+            <FileText className="size-3.5" />
+            <span>GST Receipt</span>
+          </button>
+          {accessToken ? (
+            <ReprintOrderButton
+              orderId={orderId}
+              publicOrderId={verifiedDetails?.publicOrderId}
+              accessToken={accessToken}
+            />
+          ) : null}
           <Button variant="primary" onClick={onReset}>
             <RotateCcw className="size-4" />
             Print Another Document
@@ -4908,15 +5251,24 @@ function RecentTokensModal({
                           </p>
                         )}
 
-                        <div className="mt-3">
+                        <div className="mt-3 flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             onClick={() => onSelectToken(token)}
-                            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 transition active:scale-98 cursor-pointer"
+                            className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 transition active:scale-98 cursor-pointer"
                           >
                             <span>Open Token Screen</span>
                             <ArrowRight className="size-3.5" />
                           </button>
+                          {token.orderId && token.accessToken ? (
+                            <ReprintOrderButton
+                              orderId={token.orderId}
+                              publicOrderId={token.publicOrderId}
+                              accessToken={token.accessToken}
+                              label="Reprint"
+                              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3 py-2.5 text-xs font-bold text-emerald-800 hover:bg-emerald-50 transition cursor-pointer"
+                            />
+                          ) : null}
                         </div>
                       </div>
                     );
@@ -4983,6 +5335,15 @@ function RecentTokensModal({
                             <span>View</span>
                             <ExternalLink className="size-3 text-slate-400" />
                           </button>
+                          {token.orderId && token.accessToken ? (
+                            <ReprintOrderButton
+                              orderId={token.orderId}
+                              publicOrderId={token.publicOrderId}
+                              accessToken={token.accessToken}
+                              label="Reprint"
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 transition active:scale-95 cursor-pointer"
+                            />
+                          ) : null}
                           <button
                             type="button"
                             onClick={(e) => handleDelete(token.publicOrderId, e)}

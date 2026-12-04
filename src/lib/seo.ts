@@ -3,6 +3,42 @@ import { getAppUrl } from "@/lib/env";
 
 export const SITE_NAME = "Printiva";
 export const SITE_TAGLINE = "#1 Print Automation Software & Photocopy Management System";
+export const SITE_ALTERNATE_NAMES = [
+  "printiva.co.in",
+  "printiva.in",
+  "www.printiva.co.in",
+  "Printiva App",
+  "Printiva Software",
+  "Printiva India",
+  "Printiva Agent",
+  "Printiva Desktop",
+  "Printiva Shop",
+  "Printiva QR",
+  "Printsathi",
+  "PrintSathi",
+  "PrintSaathi",
+  "Print Sathi",
+  "Print Saathi",
+  "Printsathi App",
+  "PrintSaathi App",
+  "Print iva",
+  "Printeva",
+  "Printiwa",
+  "Printva",
+  "Printivia",
+  "Printvia",
+  "Prinitva",
+  "Prentiva",
+  "Prntiva",
+  "Pritiva",
+  "Preentiva",
+  "Printivaa",
+  "Printivva",
+  "Printivo",
+  "Printia",
+  "Printeewa",
+] as const;
+
 export const SITE_DESCRIPTION =
   "Printiva is India's leading print automation software and photocopy management system for print shops, xerox stores, and cyber cafes. Customers scan a counter QR code, upload documents from their phone, and paid files print automatically on your Windows printer.";
 
@@ -13,19 +49,53 @@ export const SITE_KEYWORDS = [
   "printing software for shop",
   "photocopy software",
   "photocopy shop software",
+  "photocopy billing software",
+  "photostat shop software",
+  "photostate shop software",
+  "photocopy machine software",
   "xerox shop software",
+  "zerox shop software",
+  "zerox billing software",
+  "xeros shop software",
+  "xeros software",
   "xerox shop billing software",
+  "xerox counter software",
+  "xerox automation",
   "print shop management software",
   "automatic printing software",
+  "print out software",
+  "printout shop software",
+  "printout billing software",
+  "photo copy software",
   "digital printing service",
   "cyber cafe printing software",
+  "cyber cafe billing and printing software",
+  "CSC center printing software",
+  "college print shop software",
+  "campus printing automation",
+  "stationery shop printing software",
   "cloud printing software India",
   "print queue management software",
   "print shop billing software",
   "automatic print spooler software",
+  "self service printing India",
+  "self service print kiosk software",
+  "unattended printing software",
   "QR code printing software",
+  "QR scan and print",
+  "scan QR to print",
+  "scan and print software",
   "UPI print shop software",
+  "UPI QR print counter",
+  "WhatsApp print bot",
+  "WhatsApp to printer software",
+  "WhatsApp auto print software",
+  "WhatsApp document printing software",
   "Windows printer automation",
+  "B&W and color split printing",
+  "bulk PDF printing software",
+  "auto page count print calculator",
+  "PDF page count billing software",
   "document printing online",
   "online printing service India",
   "xerox shop billing and printing",
@@ -33,6 +103,22 @@ export const SITE_KEYWORDS = [
   "print shop near me",
   "pay and print",
   "Printiva",
+  "Printiva software",
+  "Printiva download",
+  "Printiva App",
+  "Printsathi",
+  "PrintSathi",
+  "PrintSaathi",
+  "Printsathi download",
+  "PrintSaathi app",
+  "Printeva",
+  "Printiwa",
+  "Printva",
+  "Printvia",
+  "Prinitva",
+  "Prentiva",
+  "Prntiva",
+  "Print iva",
 ];
 
 export function siteUrl(path = "/") {
@@ -60,7 +146,7 @@ export function pageMetadata({
   return {
     title: absoluteTitle ? { absolute: title } : title,
     description,
-    keywords: keywords ? [...keywords, ...SITE_KEYWORDS.slice(0, 12)] : SITE_KEYWORDS.slice(0, 12),
+    keywords: keywords ? Array.from(new Set([...keywords, ...SITE_KEYWORDS])) : SITE_KEYWORDS,
     alternates: {
       canonical: path,
       languages: {
@@ -109,6 +195,7 @@ export const NO_INDEX: Metadata["robots"] = { index: false, follow: false };
 
 const organizationId = () => `${siteUrl("/")}#organization`;
 const websiteId = () => `${siteUrl("/")}#website`;
+const softwareId = () => `${siteUrl("/")}#software`;
 
 export function organizationJsonLd() {
   return {
@@ -116,10 +203,21 @@ export function organizationJsonLd() {
     "@type": "Organization",
     "@id": organizationId(),
     name: SITE_NAME,
+    alternateName: [...SITE_ALTERNATE_NAMES],
     legalName: "Printiva Inc.",
     url: siteUrl("/"),
     logo: siteUrl("/icon.png"),
     description: SITE_DESCRIPTION,
+    disambiguatingDescription:
+      "Printiva (formerly Printsathi / PrintSaathi, also searched as Printiva App, printiva.co.in, Printeva, or Printiwa) is India's automated QR-to-printer and photocopy shop management software for Windows.",
+    sameAs: ["https://github.com/RD-TCK/Printsathi"],
+    brand: {
+      "@type": "Brand",
+      name: SITE_NAME,
+      alternateName: [...SITE_ALTERNATE_NAMES],
+      logo: siteUrl("/icon.png"),
+      url: siteUrl("/"),
+    },
     areaServed: { "@type": "Country", name: "India" },
     contactPoint: {
       "@type": "ContactPoint",
@@ -133,10 +231,15 @@ export function organizationJsonLd() {
       "Photocopy software",
       "Printing software",
       "Xerox shop software",
+      "Zerox shop software",
+      "Photostat and xerox billing software",
       "Digital printing service",
       "Print shop management software",
       "QR code ordering",
+      "Self-service QR print kiosk",
+      "WhatsApp document printing automation",
       "Online payments for print shops",
+      "Color and monochrome split print routing",
       "Automatic print spooling",
       "Windows Print Spooler automation",
     ],
@@ -149,10 +252,11 @@ export function websiteJsonLd() {
     "@type": "WebSite",
     "@id": websiteId(),
     name: SITE_NAME,
-    alternateName: `${SITE_NAME} — ${SITE_TAGLINE}`,
+    alternateName: [`${SITE_NAME} — ${SITE_TAGLINE}`, ...SITE_ALTERNATE_NAMES],
     url: siteUrl("/"),
     description: SITE_DESCRIPTION,
     inLanguage: "en-IN",
+    about: { "@id": organizationId() },
     publisher: { "@id": organizationId() },
     speakable: {
       "@type": "SpeakableSpecification",
@@ -170,13 +274,16 @@ export function softwareJsonLd() {
   return {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
+    "@id": softwareId(),
     name: `${SITE_NAME} — Print Automation Software & Photocopy System`,
     alternateName: [
       "Print Automation Software",
       "Photocopy Software",
       "Printing Software",
       "Xerox Shop Software",
+      "Zerox Shop Software",
       "Print Shop Management Software",
+      ...SITE_ALTERNATE_NAMES,
     ],
     applicationCategory: "BusinessApplication",
     applicationSubCategory: "Print Shop Management & Windows Print Spooler Automation",
@@ -191,8 +298,11 @@ export function softwareJsonLd() {
     url: siteUrl("/"),
     description:
       "India's #1 print automation software and photocopy management system. Automate customer QR document intake, instant per-page pricing, Razorpay UPI payments, and physical Windows printing.",
-    keywords:
-      "printing software, print automation software, printing software for Windows, photocopy software, xerox shop software, print shop management software, automatic printing software",
+    disambiguatingDescription:
+      "Official Printiva Windows Desktop Agent and cloud portal (formerly PrintSathi / PrintSaathi) connecting smartphone QR document uploads directly to Windows USB, Wi-Fi, and LAN printers.",
+    keywords: SITE_KEYWORDS.join(", "),
+    author: { "@id": organizationId() },
+    creator: { "@id": organizationId() },
     publisher: { "@id": organizationId() },
     featureList: [
       "Automated native Windows printing without manual download",
@@ -236,6 +346,7 @@ export function serviceJsonLd() {
     "@context": "https://schema.org",
     "@type": "Service",
     name: "Digital printing service",
+    alternateName: ["Online document printing service", "QR print and photocopy service"],
     serviceType: "Document printing",
     provider: { "@id": organizationId() },
     areaServed: { "@type": "Country", name: "India" },
@@ -246,6 +357,36 @@ export function serviceJsonLd() {
       "@type": "ServiceChannel",
       serviceUrl: siteUrl("/shops"),
       name: "Find a print shop",
+    },
+  };
+}
+
+export function webPageJsonLd({
+  title,
+  description,
+  path,
+  alternateName,
+}: {
+  title: string;
+  description: string;
+  path: string;
+  alternateName?: string[];
+}) {
+  const canonicalUrl = siteUrl(path);
+  return {
+    "@context": "https://schema.org",
+    "@type": "WebPage",
+    "@id": `${canonicalUrl}#webpage`,
+    name: title,
+    alternateName: alternateName ?? [...SITE_ALTERNATE_NAMES],
+    description,
+    url: canonicalUrl,
+    inLanguage: "en-IN",
+    isPartOf: { "@id": websiteId() },
+    about: { "@id": organizationId() },
+    primaryImageOfPage: {
+      "@type": "ImageObject",
+      url: siteUrl("/opengraph-image"),
     },
   };
 }

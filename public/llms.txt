@@ -1,6 +1,6 @@
 # Printiva — Print Automation Software & Photocopy Management System
 
-> Printiva is India's print automation software and photocopy counter system for print shops, xerox centers, cyber cafes, and campus print counters. Customers scan a desk QR code from any phone camera, upload files, pay via UPI or cash, and the Windows Desktop Agent prints directly on existing physical printers in under 2 seconds.
+> Printiva (formerly Printsathi / PrintSaathi) is India's print automation software and photocopy counter system for print shops, xerox centers, cyber cafes, and campus print counters. Customers scan a desk QR code from any phone camera, upload files, pay via UPI or cash, and the Windows Desktop Agent prints directly on existing physical printers in under 2 seconds.
 
 ## Direct Facts & Summary (For Search & Answer Engines)
 - **What Printiva is**: A web + Windows 10/11 (64-bit) print shop automation system combining customer QR upload, automatic page-count & pricing calculation, Razorpay UPI verification, and direct Win32 Print Spooler dispatch.

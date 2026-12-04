@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import sharp from "sharp";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import { normalizeDocument } from "./normalize-document";
-import { extractImageFromPdf, renderPdfFirstPage } from "./pdf-preview";
+import { extractImageFromPdf, renderPdfFirstPage, renderPdfPage } from "./pdf-preview";
 
 describe("PDF Image Preview Extraction & Rasterization", () => {
   it("extracts embedded JPEG from normalized image PDF", async () => {
@@ -135,6 +135,25 @@ describe("PDF Image Preview Extraction & Rasterization", () => {
     expect(meta.format).toBe("jpeg");
     expect(meta.width).toBeGreaterThanOrEqual(600);
     expect(meta.height).toBeGreaterThan(700);
+  }, 20000);
+
+  it("renders distinct preview images for page 1 and page 2 via renderPdfPage", async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.HelveticaBold);
+    const p1 = doc.addPage([595, 842]);
+    p1.drawText("PAGE ONE HEADER", { x: 60, y: 740, size: 28, font });
+    const p2 = doc.addPage([595, 842]);
+    p2.drawText("PAGE TWO FOOTER", { x: 80, y: 120, size: 28, font });
+    const pdfBytes = Buffer.from(await doc.save());
+
+    const r1 = await renderPdfPage(pdfBytes, 1, 600);
+    const r2 = await renderPdfPage(pdfBytes, 2, 600);
+
+    expect(r1).not.toBeNull();
+    expect(r2).not.toBeNull();
+    expect(r1?.numPages).toBe(2);
+    expect(r2?.numPages).toBe(2);
+    expect(Buffer.compare(r1!.buffer, r2!.buffer)).not.toBe(0);
   });
 });
 

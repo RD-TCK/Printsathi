@@ -7,7 +7,7 @@ import { LandingScrollStage } from "@/components/landing-scroll-stage";
 import { StatsStrip } from "@/components/stats-strip";
 import { SupportedPrinters } from "@/components/supported-printers";
 import { JsonLd } from "@/components/json-ld";
-import { faqJsonLd, howToJsonLd, pageMetadata, softwareJsonLd } from "@/lib/seo";
+import { faqJsonLd, howToJsonLd, pageMetadata, softwareJsonLd, webPageJsonLd } from "@/lib/seo";
 
 export const metadata = pageMetadata({
   title: "Printiva — Printing Software & Print Automation System for Xerox Shops",
@@ -32,6 +32,12 @@ export default function Home() {
     <div className="min-h-screen bg-white text-ink overflow-x-clip dark:bg-[#121722] dark:text-slate-100">
       <JsonLd
         data={[
+          webPageJsonLd({
+            title: "Printiva — Printing Software & Print Automation System for Xerox Shops",
+            description:
+              "India's automated printing software and photocopy shop system. Customers scan your counter QR, upload files, and pay via UPI; your Windows printer prints automatically in 2 seconds.",
+            path: "/",
+          }),
           softwareJsonLd(),
           faqJsonLd(faqItems),
           howToJsonLd({

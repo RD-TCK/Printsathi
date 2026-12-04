@@ -15,6 +15,7 @@ const createPaymentOrderSchema = z.object({
   orderId: z.string().uuid(),
   shopIdentifier: z.string().min(1),
   accessToken: z.string().min(10).optional(),
+  customerPhone: z.string().trim().max(20).optional(),
   idempotencyKey: z.string().optional(),
   paymentMode: z.enum(["razorpay", "mock"]).default("razorpay"),
 });
@@ -35,7 +36,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const { orderId, shopIdentifier, accessToken, idempotencyKey, paymentMode } = parsed.data;
+  const { orderId, shopIdentifier, accessToken, customerPhone, idempotencyKey, paymentMode } = parsed.data;
+  const cleanCustomerPhone = customerPhone?.replace(/[^\d+\-\s()]/g, "").trim().slice(0, 20) || "";
   if (paymentMode === "mock" && !mockPaymentsEnabled())
     return NextResponse.json({ error: "Mock payments are disabled on this server." }, { status: 403 });
 
@@ -441,6 +443,7 @@ export async function POST(request: Request) {
           razorpay_key_id: razorpayConfig.keyId,
           receipt: razorpayOrder.receipt,
           notes: razorpayOrder.notes,
+          ...(cleanCustomerPhone ? { customer_phone: cleanCustomerPhone } : {}),
         },
       })
       .eq("id", existingPayment.id)
@@ -469,6 +472,7 @@ export async function POST(request: Request) {
           razorpay_key_id: razorpayConfig.keyId,
           receipt: razorpayOrder.receipt,
           notes: razorpayOrder.notes,
+          ...(cleanCustomerPhone ? { customer_phone: cleanCustomerPhone } : {}),
         },
       })
       .select("id")

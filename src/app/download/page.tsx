@@ -3,7 +3,7 @@ import { ArrowRight, Cpu, Download, KeyRound, Printer, ShieldCheck, Usb, Zap } f
 import { SiteHeader } from "@/components/site-header";
 import { MarketingFooter } from "@/components/marketing-site";
 import { JsonLd } from "@/components/json-ld";
-import { breadcrumbJsonLd, pageMetadata } from "@/lib/seo";
+import { breadcrumbJsonLd, pageMetadata, softwareJsonLd } from "@/lib/seo";
 import { Button } from "@/components/ui/button";
 
 export const metadata = pageMetadata({
@@ -24,10 +24,13 @@ export default function DownloadPage() {
   return (
     <div className="min-h-screen bg-white text-ink dark:bg-[#090b0f] dark:text-slate-100">
       <JsonLd
-        data={breadcrumbJsonLd([
-          ["Home", "/"],
-          ["Download", "/download"],
-        ])}
+        data={[
+          softwareJsonLd(),
+          breadcrumbJsonLd([
+            ["Home", "/"],
+            ["Download", "/download"],
+          ]),
+        ]}
       />
       <SiteHeader />
 
@@ -36,7 +39,7 @@ export default function DownloadPage() {
         <section className="border-b border-line bg-gradient-to-b from-emerald-50/50 via-white to-sky-50/30 dark:border-white/[0.08] dark:from-[#0e151a] dark:via-[#0d1016] dark:to-[#0c1218] py-16 lg:py-20">
           <div className="mx-auto max-w-4xl px-6 text-center lg:px-8">
             <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mb-3">
-              Release v1.8.39 for Windows
+              Release v1.8.40 for Windows
             </p>
             <h1 className="text-3xl font-bold tracking-tight text-brand-950 dark:text-white sm:text-5xl">
               Printiva Desktop Agent for Windows
@@ -49,7 +52,7 @@ export default function DownloadPage() {
               <Button asChild size="lg" variant="primary">
                 <a href="/api/agent/download" className="gap-2.5">
                   <Download className="size-5" />
-                  Download Windows Agent (v1.8.39 .exe)
+                  Download Windows Agent (v1.8.40 .exe)
                 </a>
               </Button>
               <Button asChild size="lg" variant="secondary">

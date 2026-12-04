@@ -2,7 +2,12 @@ import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
-import { WhatsAppAgentService, isSupportedWhatsAppPrintFile } from "./whatsapp";
+import {
+  MAX_WHATSAPP_FILES_PER_LINK,
+  WhatsAppAgentService,
+  isSupportedWhatsAppPrintFile,
+  splitIntoWhatsAppChunks,
+} from "./whatsapp";
 import {
   buildWhatsAppBatchFailureReply,
   buildWhatsAppBatchSuccessReply,
@@ -351,6 +356,38 @@ describe("WhatsApp Agent Service", () => {
       expect(buildWhatsAppFallbackErrorReply("document is password-protected", false)).toContain(
         "password-protected or damaged",
       );
+    });
+
+    it("caps each configuration link at 10 files and splits >10 files across multiple links", () => {
+      expect(MAX_WHATSAPP_FILES_PER_LINK).toBe(10);
+
+      const tenFiles = Array.from({ length: 10 }, (_, i) => `file_${i + 1}.pdf`);
+      const singleLinkChunks = splitIntoWhatsAppChunks(tenFiles);
+      expect(singleLinkChunks).toHaveLength(1);
+      expect(singleLinkChunks[0]).toHaveLength(10);
+
+      const twelveFiles = Array.from({ length: 12 }, (_, i) => ({
+        filename: `file_${i + 1}.pdf`,
+        pageCount: 2,
+      }));
+      const twoLinkChunks = splitIntoWhatsAppChunks(twelveFiles);
+      expect(twoLinkChunks).toHaveLength(2);
+      expect(twoLinkChunks[0]).toHaveLength(10);
+      expect(twoLinkChunks[1]).toHaveLength(2);
+
+      const reply = buildWhatsAppBatchSuccessReply({
+        shopName: "Campus Print",
+        chunks: twoLinkChunks.map((docs, idx) => ({
+          configUrl: `https://printiva.co.in/c/order-${idx + 1}`,
+          documents: docs,
+        })),
+      });
+
+      expect(reply).toContain("*Campus Print* · Printiva · 2 orders (12 files · 24 pages)");
+      expect(reply).toContain("*Order 1:* https://printiva.co.in/c/order-1\n10 files · 20 pages:");
+      expect(reply).toContain("*Order 2:* https://printiva.co.in/c/order-2\n2 files · 4 pages:");
+      expect(reply).toContain("10. file_10.pdf (2 pages)");
+      expect(reply).toContain("11. file_11.pdf (2 pages)");
     });
   });
 });

@@ -3,6 +3,7 @@ import os from "node:os";
 import type { DiscoveredPrinter } from "./types";
 import { logger } from "./logger";
 import { loadConfig } from "./config";
+import { discoverPrintersViaBridge, type Win32PrinterRow } from "./win32-spooler";
 
 function runPowerShellScript(script: string, timeoutMs: number = 8000): Promise<string> {
   return new Promise((resolve) => {
@@ -89,9 +90,27 @@ export async function discoverWindowsPrinters(forceRefresh = false): Promise<Dis
       colorOverrides[key.trim().toLowerCase()] = Boolean(val);
     }
 
-    // Coalesce Win32_Printer, Get-PnpDevice, and Win32_PrinterConfiguration into ONE PowerShell invocation
-    // to minimize .NET CLR & WMI overhead on low-spec (i3) shop machines.
-    const combinedScript = `
+    // Fast Path: Query our persistent native Win32/C# spooler bridge (~11ms, zero PowerShell spawn).
+    const bridgeBundle = await discoverPrintersViaBridge();
+    let parsedBundle: { Printers?: unknown; Configs?: unknown } | null = null;
+    const colorMap = new Map<string, boolean>();
+    const duplexMap = new Map<string, boolean>();
+
+    if (bridgeBundle && Array.isArray(bridgeBundle.Printers)) {
+      parsedBundle = { Printers: bridgeBundle.Printers, Configs: [] };
+      for (const row of bridgeBundle.Printers as Win32PrinterRow[]) {
+        if (!row?.Name) continue;
+        const key = String(row.Name).trim().toLowerCase();
+        if (row.Color === 1 || row.Color === 2) {
+          colorMap.set(key, row.Color === 2);
+        }
+        if (typeof row.Duplex === "boolean") {
+          duplexMap.set(key, row.Duplex);
+        }
+      }
+    } else {
+      // Fallback: Coalesce Win32_Printer, Get-PnpDevice, and Win32_PrinterConfiguration into ONE PowerShell invocation
+      const combinedScript = `
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 $printers = Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue
 if (-not $printers) {
@@ -100,7 +119,7 @@ if (-not $printers) {
 if (-not $printers) {
   $printers = Get-Printer -ErrorAction SilentlyContinue
 }
-$pnp = Get-PnpDevice -Class Printer -ErrorAction SilentlyContinue
+$pnp = Get-PnpDevice -Class Printer,PrintQueue -ErrorAction SilentlyContinue
 $configs = Get-CimInstance Win32_PrinterConfiguration -ErrorAction SilentlyContinue
 if (-not $configs) {
   $configs = Get-WmiObject Win32_PrinterConfiguration -ErrorAction SilentlyContinue
@@ -113,7 +132,7 @@ $printerRows = @(foreach ($p in $printers) {
     Where-Object {
       $_.FriendlyName -eq $pName -or
       ($baseName -and $_.FriendlyName -eq $baseName) -or
-      ($p.PortName -and $_.InstanceId -like "*$($p.PortName)*")
+      ($p.PortName -and $p.PortName -notmatch '^FILE:|^PORTPROMPT:' -and $_.InstanceId -like "*$($p.PortName)*")
     } |
     Sort-Object @{ Expression = { if ($_.Present) { 0 } else { 1 } } } |
     Select-Object -First 1
@@ -145,24 +164,22 @@ if ($configs) {
 } | ConvertTo-Json -Compress -Depth 4
 `;
 
-    const combinedOut = await runPowerShellScript(combinedScript, 8000);
-    const trimmed = combinedOut.trim();
-    if (!trimmed) {
-      logger.warn("PowerShell printer discovery returned empty output.");
-      return getFallbackPrinters();
+      const combinedOut = await runPowerShellScript(combinedScript, 8000);
+      const trimmed = combinedOut.trim();
+      if (!trimmed) {
+        logger.warn("PowerShell printer discovery returned empty output.");
+        return getFallbackPrinters();
+      }
+
+      try {
+        parsedBundle = JSON.parse(trimmed) as { Printers?: unknown; Configs?: unknown };
+      } catch {
+        logger.warn("Could not parse Win32_Printer JSON directly, attempting fallback.");
+        return getFallbackPrinters();
+      }
     }
 
-    let parsedBundle: { Printers?: unknown; Configs?: unknown } | null = null;
-    try {
-      parsedBundle = JSON.parse(trimmed) as { Printers?: unknown; Configs?: unknown };
-    } catch {
-      logger.warn("Could not parse Win32_Printer JSON directly, attempting fallback.");
-      return getFallbackPrinters();
-    }
-
-    // Build map of printerName -> isColor and isDuplex
-    const colorMap = new Map<string, boolean>();
-    const duplexMap = new Map<string, boolean>();
+    // Build map of printerName -> isColor and isDuplex from fallback Configs when present
     try {
       const rawConfigs = parsedBundle?.Configs;
       if (rawConfigs) {
@@ -171,10 +188,10 @@ if ($configs) {
           if (item && item.Name) {
             const key = String(item.Name).trim().toLowerCase();
             // In Win32_PrinterConfiguration, Color == 2 means Color, 1 means Monochrome
-            if (item.Color !== undefined && item.Color !== null) {
+            if (item.Color !== undefined && item.Color !== null && !colorMap.has(key)) {
               colorMap.set(key, Number(item.Color) === 2);
             }
-            if (item.Duplex !== undefined && item.Duplex !== null) {
+            if (item.Duplex !== undefined && item.Duplex !== null && !duplexMap.has(key)) {
               duplexMap.set(key, Boolean(item.Duplex));
             }
           }
@@ -200,16 +217,21 @@ if ($configs) {
         const statusCode = Number(item.PrinterStatus);
         const isWorkOffline = Boolean(item.WorkOffline);
         const isUsb = Boolean(portName && /^(usb|dot4)/i.test(portName)) || item.PnpPresent !== null;
+        const isWsdOrNetwork = Boolean(
+          portName && /^(wsd|ip_|192\.|10\.|172\.|http|\\\\|cnmfnp|ep|hp)/i.test(portName),
+        );
         const isPnpDisconnected = item.PnpPresent === false;
         const isExplicitOffline = statusCode === 7;
 
         // Physical Disconnection:
-        // A USB printer is disconnected ONLY when absent from the USB bus (PnpPresent === false).
-        // If PnpPresent === true, the hardware IS plugged in and powered; WorkOffline = true simply
-        // means Windows Spooler entered power-saving deep sleep / idle timeout.
+        // - USB printers: disconnected only when absent from PnP (PnpPresent === false).
+        // - WSD / Network printers in Windows deep sleep set WorkOffline=true with PnpPresent=null:
+        //   keep them online (isSleeping=true) so Printiva can wake them cleanly instead of blocking jobs.
         const isPhysicallyDisconnected = isUsb
-          ? isPnpDisconnected
-          : isPnpDisconnected || (isWorkOffline && item.PnpPresent !== true) || isExplicitOffline;
+          ? isPnpDisconnected || isExplicitOffline
+          : isWsdOrNetwork
+            ? isPnpDisconnected || isExplicitOffline
+            : isPnpDisconnected || (isWorkOffline && item.PnpPresent !== true) || isExplicitOffline;
 
         // Detect if printer is in sleep / idle power-saving state:
         const isSleeping = !isPhysicallyDisconnected && (isWorkOffline || statusCode === 11);
@@ -390,9 +412,9 @@ function getFallbackPrinters(): DiscoveredPrinter[] {
 
 export function isPhysicalPrinter(printer: DiscoveredPrinter): boolean {
   return (
-    !/onenote|print to pdf|xps|fax|pdfcreator|cutepdf|bullzip|dopdf/i.test(
+    !/onenote|print to pdf|xps|fax|pdfcreator|cutepdf|bullzip|dopdf|anydesk|teamviewer|adobe pdf|foxit/i.test(
       `${printer.name} ${printer.driverName || ""}`,
-    ) && !/^(nul:|portprompt:|file:)$/i.test(printer.portName || "")
+    ) && !/^(nul:|portprompt:|file:|anydesk)$/i.test(printer.portName || "")
   );
 }
 

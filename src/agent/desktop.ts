@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, Tray, nativeImage, shell, powerSaveBlocker } from "electron";
+import { app, BrowserWindow, Menu, Tray, dialog, nativeImage, shell, powerSaveBlocker } from "electron";
 import { agentDaemon } from "./daemon";
 import { AgentWebServer } from "./ui";
 import { logger } from "./logger";
@@ -89,6 +89,17 @@ async function startDesktopAgent() {
   createTray();
   createWindow();
 
+  const isLaunchedHidden = () =>
+    process.argv.includes("--hidden") ||
+    Boolean((app.getLoginItemSettings() as { wasOpenedAsHidden?: boolean }).wasOpenedAsHidden);
+
+  const launchHidden = isLaunchedHidden();
+  if (!launchHidden) {
+    mainWindow?.show();
+  }
+
+  setupAutoUpdater();
+
   app.on("activate", () => {
     if (!mainWindow) createWindow();
     else {
@@ -149,12 +160,18 @@ function createWindow() {
       mainWindow?.loadURL(dashboardUrl).catch(() => {});
     }, 1000);
   });
+  const isLaunchedHiddenNow = () =>
+    process.argv.includes("--hidden") ||
+    Boolean((app.getLoginItemSettings() as { wasOpenedAsHidden?: boolean }).wasOpenedAsHidden);
+
   mainWindow.once("ready-to-show", () => {
-    mainWindow?.show();
-    mainWindow?.focus();
+    if (!isLaunchedHiddenNow()) {
+      mainWindow?.show();
+      mainWindow?.focus();
+    }
   });
   setTimeout(() => {
-    if (mainWindow && !mainWindow.isVisible()) {
+    if (!isLaunchedHiddenNow() && mainWindow && !mainWindow.isVisible()) {
       mainWindow.show();
       mainWindow.focus();
     }
@@ -186,6 +203,144 @@ function createTray() {
     ]),
   );
   tray.on("double-click", () => mainWindow?.show());
+}
+
+function setupAutoUpdater() {
+  if (!app.isPackaged) {
+    agentDaemon.setUpdateStatus?.({ status: "idle", message: "Auto-updates active in packaged builds." });
+    return;
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { autoUpdater } = require("electron-updater") as typeof import("electron-updater");
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+
+    let promptedVersion: string | null = null;
+    let idleCheckTimer: NodeJS.Timeout | null = null;
+
+    const triggerInstall = async () => {
+      if (!agentDaemon.isIdleForUpdate()) return false;
+      if (idleCheckTimer) {
+        clearInterval(idleCheckTimer);
+        idleCheckTimer = null;
+      }
+      isQuitting = true;
+      agentDaemon.stop();
+      webServer?.stop();
+      autoUpdater.quitAndInstall(false, true);
+      return true;
+    };
+
+    agentDaemon.setInstallUpdateHandler?.(() => triggerInstall());
+
+    const promptWhenIdle = (version: string) => {
+      if (promptedVersion === version) return;
+      const attemptPrompt = async () => {
+        if (promptedVersion === version) {
+          if (idleCheckTimer) {
+            clearInterval(idleCheckTimer);
+            idleCheckTimer = null;
+          }
+          return;
+        }
+        if (!agentDaemon.isIdleForUpdate()) return;
+        if (idleCheckTimer) {
+          clearInterval(idleCheckTimer);
+          idleCheckTimer = null;
+        }
+        promptedVersion = version;
+        const msgOpts: Electron.MessageBoxOptions = {
+          type: "info",
+          title: "Printiva Update Ready",
+          message: `Printiva Desktop Agent v${version} has been downloaded.`,
+          detail: "All printers are currently idle. Restart now to apply the update safely?",
+          buttons: ["Restart & Update", "Later"],
+          defaultId: 0,
+          cancelId: 1,
+        };
+        const result = mainWindow
+          ? await dialog.showMessageBox(mainWindow, msgOpts)
+          : await dialog.showMessageBox(msgOpts);
+        if (result.response === 0) {
+          await triggerInstall();
+        }
+      };
+
+      void attemptPrompt();
+      if (!idleCheckTimer && promptedVersion !== version) {
+        idleCheckTimer = setInterval(() => {
+          void attemptPrompt();
+        }, 15000);
+      }
+    };
+
+    autoUpdater.on("checking-for-update", () => {
+      agentDaemon.setUpdateStatus?.({
+        status: "checking",
+        checkedAt: new Date().toISOString(),
+        message: "Checking for updates...",
+      });
+    });
+
+    autoUpdater.on("update-available", (info) => {
+      agentDaemon.setUpdateStatus?.({
+        status: "available",
+        version: info.version,
+        checkedAt: new Date().toISOString(),
+        message: `Downloading v${info.version}...`,
+      });
+    });
+
+    autoUpdater.on("update-not-available", () => {
+      agentDaemon.setUpdateStatus?.({
+        status: "idle",
+        checkedAt: new Date().toISOString(),
+        message: "Up to date",
+      });
+    });
+
+    autoUpdater.on("download-progress", (progress) => {
+      agentDaemon.setUpdateStatus?.({
+        status: "downloading",
+        percent: Math.round(progress.percent || 0),
+        message: `Downloading update (${Math.round(progress.percent || 0)}%)...`,
+      });
+    });
+
+    autoUpdater.on("error", (err) => {
+      logger.warn("Auto-updater check failed:", { error: err instanceof Error ? err.message : String(err) });
+      agentDaemon.setUpdateStatus?.({
+        status: "error",
+        checkedAt: new Date().toISOString(),
+        message: "Update check unavailable offline",
+      });
+    });
+
+    autoUpdater.on("update-downloaded", (info) => {
+      logger.info(`Printiva Agent v${info.version} downloaded and ready to install when idle.`);
+      agentDaemon.setUpdateStatus?.({
+        status: "downloaded",
+        version: info.version,
+        percent: 100,
+        checkedAt: new Date().toISOString(),
+        message: `Update v${info.version} ready to install`,
+      });
+      promptWhenIdle(info.version);
+    });
+
+    const runCheck = () => {
+      autoUpdater.checkForUpdates().catch((err) => {
+        logger.debug("Scheduled update check skipped:", { error: err instanceof Error ? err.message : String(err) });
+      });
+    };
+
+    setTimeout(runCheck, 10000);
+    setInterval(runCheck, 4 * 60 * 60 * 1000);
+  } catch (err) {
+    logger.warn("Failed to initialize electron-updater:", { error: String(err) });
+  }
 }
 
 function quitDesktopAgent() {

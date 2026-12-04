@@ -139,7 +139,7 @@ class ResilientStandardFontDataFactory {
     ];
     for (const url of cdnUrls) {
       try {
-        const res = await fetch(url);
+        const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
         if (res.ok) {
           const ab = await res.arrayBuffer();
           const data = new Uint8Array(ab);
@@ -177,7 +177,7 @@ class ResilientCMapReaderFactory {
     }
     try {
       const cdnUrl = `https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/${filename}`;
-      const res = await fetch(cdnUrl);
+      const res = await fetch(cdnUrl, { signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const data = new Uint8Array(await res.arrayBuffer());
         setBoundedAsset(cmapCache, filename, data);
@@ -306,15 +306,17 @@ export async function extractImageFromPdf(pdfBuffer: Buffer): Promise<{ buffer: 
 }
 
 /**
- * Renders the first page of ANY PDF buffer (text, fonts, vectors, Word docs, photos)
+ * Renders ANY specific page (1-based) of a PDF buffer (text, fonts, vectors, Word docs, photos)
  * into a high-quality JPEG image buffer.
  */
-export async function renderPdfFirstPage(
+export async function renderPdfPage(
   pdfBuffer: Buffer,
+  pageNumber = 1,
   targetWidth = 900,
-): Promise<{ buffer: Buffer; mimeType: string } | null> {
+): Promise<{ buffer: Buffer; mimeType: string; numPages: number } | null> {
+  const requestedPage = Math.max(1, Math.floor(Number.isFinite(pageNumber) ? pageNumber : 1));
   // 1. Full PDF rasterization via @napi-rs/canvas + pdfjs-dist
-  // Always rasterizes the complete first page (all text, fonts, tables, barcodes, and graphics)
+  // Always rasterizes the complete requested page (all text, fonts, tables, barcodes, and graphics)
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const napiCanvas = require("@napi-rs/canvas");
@@ -349,7 +351,8 @@ export async function renderPdfFirstPage(
       pdfDoc = await loadingTask.promise;
       if (!pdfDoc || pdfDoc.numPages < 1) return null;
 
-      const page = await pdfDoc.getPage(1);
+      const safePage = Math.min(requestedPage, pdfDoc.numPages);
+      const page = await pdfDoc.getPage(safePage);
       const initialViewport = page.getViewport({ scale: 1.0 });
 
       const scale = Math.min(2.5, Math.max(0.6, targetWidth / Math.max(1, initialViewport.width)));
@@ -368,7 +371,7 @@ export async function renderPdfFirstPage(
       }).promise;
 
       const buffer = canvas.toBuffer("image/jpeg", 82);
-      return { buffer, mimeType: "image/jpeg" };
+      return { buffer, mimeType: "image/jpeg", numPages: pdfDoc.numPages };
     } finally {
       try {
         await pdfDoc?.destroy?.();
@@ -378,20 +381,34 @@ export async function renderPdfFirstPage(
       } catch {}
     }
   } catch (error) {
-    console.warn("[renderPdfFirstPage] Fallback: Could not rasterize PDF page 1:", error);
-    // 2. Fallback: Only extract embedded image if rasterization failed completely
+    console.warn(`[renderPdfPage] Fallback: Could not rasterize PDF page ${requestedPage}:`, error);
+    // 2. Fallback: Only extract embedded image for page 1 if rasterization failed completely
     // AND the extracted image is large enough to represent a full page (not a tiny icon or logo)
-    try {
-      const fallback = await extractImageFromPdf(pdfBuffer);
-      if (fallback?.buffer) {
-        const meta = await sharp(fallback.buffer).metadata();
-        if (meta.width && meta.height && meta.width >= 400 && meta.height >= 400) {
-          return fallback;
+    if (requestedPage === 1) {
+      try {
+        const fallback = await extractImageFromPdf(pdfBuffer);
+        if (fallback?.buffer) {
+          const meta = await sharp(fallback.buffer).metadata();
+          if (meta.width && meta.height && meta.width >= 400 && meta.height >= 400) {
+            return { ...fallback, numPages: 1 };
+          }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     return null;
   }
+}
+
+/**
+ * Renders the first page of ANY PDF buffer (text, fonts, vectors, Word docs, photos)
+ * into a high-quality JPEG image buffer.
+ */
+export async function renderPdfFirstPage(
+  pdfBuffer: Buffer,
+  targetWidth = 900,
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const rendered = await renderPdfPage(pdfBuffer, 1, targetWidth);
+  return rendered ? { buffer: rendered.buffer, mimeType: rendered.mimeType } : null;
 }

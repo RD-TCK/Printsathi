@@ -64,12 +64,20 @@ export async function POST(request: Request) {
     );
   }
 
-  // If permanent failure and job has an associated order, mark the order as failed
+  // Preserve partially_printed status if sibling jobs in this order already completed;
+  // only mark the whole order failed if nothing in it finished cleanly.
   if (!retryable && success.order_id) {
+    const { data: siblingJobs } = await adminClient
+      .from("print_jobs")
+      .select("id, status")
+      .eq("order_id", success.order_id)
+      .neq("id", parsed.data.jobId);
+
+    const hasCompletedSibling = (siblingJobs || []).some((j) => j.status === "completed");
     await adminClient
       .from("orders")
       .update({
-        status: "failed",
+        status: hasCompletedSibling ? "partially_printed" : "failed",
         updated_at: new Date().toISOString(),
       })
       .eq("id", success.order_id)

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -14,13 +14,17 @@ import {
   ShieldCheck,
   XCircle,
 } from "lucide-react";
+import { downloadOrPrintGstReceipt } from "@/lib/customer-receipt";
 
 type TrackResult = {
   publicId: string;
   status: string;
   shopName: string;
+  shopPublicId?: string | null;
   totalAmount: number;
   totalPages: number;
+  colorPages?: number;
+  blackAndWhitePages?: number;
   paymentMode?: string;
   tokenNumber?: number | null;
   expiresAt?: string | null;
@@ -43,12 +47,15 @@ export default function PublicTrackPage() {
   const [result, setResult] = useState<null | { found: false } | TrackResult>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function trackById(rawQuery: string) {
+  const trackById = useCallback(async (rawQuery: string, opts?: { silent?: boolean }) => {
     const cleanId = rawQuery.trim().replace(/^#+/, "");
     if (!cleanId) return;
-    setLoading(true);
-    setError(null);
-    setResult(null);
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+      setResult(null);
+    }
     try {
       const res = await fetch(`/api/customer/track?id=${encodeURIComponent(cleanId)}`);
       const text = await res.text();
@@ -62,24 +69,58 @@ export default function PublicTrackPage() {
       if (!("found" in data) && !("publicId" in data)) throw new Error("Invalid tracking response.");
       setResult(data);
     } catch (err) {
-      let msg = err instanceof Error ? err.message : "Could not track order.";
-      if (msg.includes("Unexpected end of JSON input")) {
-        msg = "Unable to process tracking response. Please try again.";
+      if (!silent) {
+        let msg = err instanceof Error ? err.message : "Could not track order.";
+        if (msg.includes("Unexpected end of JSON input")) {
+          msg = "Unable to process tracking response. Please try again.";
+        }
+        setError(msg);
       }
-      setError(msg);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const paramId = new URLSearchParams(window.location.search).get("id");
     if (paramId && paramId.trim()) {
-      setOrderId(paramId.trim());
-      void trackById(paramId.trim());
+      const clean = paramId.trim();
+      const timer = setTimeout(() => {
+        setOrderId(clean);
+        void trackById(clean);
+      }, 0);
+      return () => clearTimeout(timer);
     }
-  }, []);
+  }, [trackById]);
+
+  const trackedPublicId = result && !("found" in result) ? result.publicId : null;
+  const trackedStatus = result && !("found" in result) ? result.status : null;
+  const trackedJobsDone =
+    result && !("found" in result) && result.jobs.length > 0 && result.jobs.every((j) => j.status === "completed");
+  const isTerminalTrackState =
+    Boolean(trackedJobsDone) ||
+    ["completed", "cancelled", "expired", "failed"].includes(trackedStatus || "");
+
+  useEffect(() => {
+    if (!trackedPublicId || isTerminalTrackState) return;
+    const poll = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        void trackById(trackedPublicId, { silent: true });
+      }
+    };
+    const timer = setInterval(poll, 5000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void trackById(trackedPublicId, { silent: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [trackedPublicId, isTerminalTrackState, trackById]);
 
   async function handleTrack(e: React.FormEvent) {
     e.preventDefault();
@@ -349,6 +390,54 @@ function TrackResultCard({ data }: { data: TrackResult }) {
             </div>
           </div>
         )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-100 pt-3">
+          {!allDone && !isCancelled && !isExpired && data.status !== "failed" ? (
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
+              <span className="size-2 rounded-full bg-emerald-500 animate-pulse" />
+              Live updates every 5s
+            </span>
+          ) : (
+            <span className="text-[11px] text-slate-400">Printiva Digital Order Record</span>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                downloadOrPrintGstReceipt({
+                  publicOrderId: data.publicId,
+                  shopName: data.shopName,
+                  createdAt: data.createdAt,
+                  paymentMode: data.paymentMode || "online",
+                  tokenNumber: data.tokenNumber,
+                  paymentTxnId: data.paymentTxnId,
+                  paymentStatus: data.paymentStatus,
+                  totalAmount: data.totalAmount,
+                  totalPages: data.totalPages,
+                  colorPages: data.colorPages,
+                  blackAndWhitePages: data.blackAndWhitePages,
+                  documents: data.jobs.map((j) => ({
+                    filename: j.filename || `Print Job #${j.id.slice(0, 8)}`,
+                    pageCount: j.pages,
+                  })),
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+            >
+              <FileText className="size-3.5 text-emerald-600" />
+              <span>GST Receipt</span>
+            </button>
+            {data.shopPublicId && (
+              <Link
+                href={`/shop/${encodeURIComponent(data.shopPublicId)}`}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 transition"
+              >
+                <Printer className="size-3.5" />
+                <span>Print Again at Shop</span>
+              </Link>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );

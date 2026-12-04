@@ -114,11 +114,11 @@ describe("automatic dispatch safety", () => {
     expect(mocks.failure).not.toHaveBeenCalled();
   });
 
-  it("does not print when dispatch acknowledgement is lost", async () => {
+  it("does not print and allows retry when dispatch acknowledgement fails", async () => {
     mocks.submit.mockRejectedValue(new Error("Connection lost"));
     await processJob();
     expect(mocks.print).not.toHaveBeenCalled();
-    expect(mocks.failure).toHaveBeenCalledWith("job-123456", "Connection lost", false);
+    expect(mocks.failure).toHaveBeenCalledWith("job-123456", "Connection lost", true);
   });
 
   it("never automatically retries after the renderer starts", async () => {

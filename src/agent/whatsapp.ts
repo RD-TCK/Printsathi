@@ -32,6 +32,21 @@ import {
   buildWhatsAppTextReply,
 } from "./whatsapp-replies";
 
+export const MAX_WHATSAPP_FILES_PER_LINK = 10;
+
+/** Splits an attachment list into configuration-link chunks with at most `maxPerLink` files each. */
+export function splitIntoWhatsAppChunks<T>(
+  items: readonly T[],
+  maxPerLink = MAX_WHATSAPP_FILES_PER_LINK,
+): T[][] {
+  const safeLimit = Math.max(1, Math.floor(maxPerLink));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeLimit) {
+    chunks.push(items.slice(i, i + safeLimit));
+  }
+  return chunks;
+}
+
 export interface WhatsAppEvent {
   id: string;
   timestamp: string;
@@ -1074,8 +1089,8 @@ export class WhatsAppAgentService {
   }
 
   /**
-   * Flushes the batched documents for a sender: uploads all files into ONE draft order
-   * and sends a single clean configuration link.
+   * Flushes the batched documents for a sender: splits into chunks of up to 10 files
+   * per configuration link so >10 files cleanly receive multiple configuration links.
    */
   private async flushBatch(remoteJid: string): Promise<void> {
     if (this.activeFlushes.has(remoteJid) || (this.inFlightDownloads.get(remoteJid) || 0) > 0) {
@@ -1131,15 +1146,11 @@ export class WhatsAppAgentService {
       const serverUrl = config.serverUrl.replace(/\/+$/, "");
       const uploadUrl = `${serverUrl}/api/agent/whatsapp-upload`;
 
-      // Upload batch files in chunks of up to 15 to avoid 4.5MB payload limit on fallback
-      const CHUNK_SIZE = 15;
-      const chunks: PendingWhatsAppAttachment[][] = [];
-      for (let i = 0; i < attachments.length; i += CHUNK_SIZE) {
-        chunks.push(attachments.slice(i, i + CHUNK_SIZE));
-      }
+      // Cap each configuration link to 10 documents; >10 files split across separate links/orders
+      const chunks = splitIntoWhatsAppChunks(attachments, MAX_WHATSAPP_FILES_PER_LINK);
 
       logger.info(
-        `Uploading batch of ${attachments.length} document(s) for +${senderPhone} in ${chunks.length} chunk(s) (max ${CHUNK_SIZE}/order)...`,
+        `Uploading batch of ${attachments.length} document(s) for +${senderPhone} in ${chunks.length} chunk(s) (max ${MAX_WHATSAPP_FILES_PER_LINK}/link)...`,
       );
 
       const chunkResults: Array<{
@@ -1155,6 +1166,7 @@ export class WhatsAppAgentService {
           configUrl: string;
           documents: Array<{ id: string; filename: string; pageCount: number }>;
         } | null = null;
+        let allChunkFilesSkippedLocally = false;
 
         // 1. Local-First Processing (Zero Cloud Upload, Instant SSD Print Execution)
         // Bound conversion/rendering concurrency to 2 workers so batch bursts never spike CPU/RAM on shop PCs.
@@ -1197,7 +1209,9 @@ export class WhatsAppAgentService {
             }
           });
 
-          if (successfulDocs.length > 0) {
+          if (successfulDocs.length === 0) {
+            allChunkFilesSkippedLocally = true;
+          } else if (successfulDocs.length > 0) {
             const registerUrl = `${serverUrl}/api/agent/whatsapp-upload/register-local`;
             const registerRes = await fetch(registerUrl, {
               method: "POST",
@@ -1268,7 +1282,7 @@ export class WhatsAppAgentService {
         }
 
         // 2. Direct Presigned Supabase Storage upload fallback (if local registration failed)
-        if (!chunkResult) {
+        if (!chunkResult && !allChunkFilesSkippedLocally) {
           try {
             const presignUrl = `${serverUrl}/api/agent/whatsapp-upload/presign`;
             const presignRes = await fetch(presignUrl, {
@@ -1361,7 +1375,7 @@ export class WhatsAppAgentService {
         }
 
         // 3. Fallback to standard multipart upload if presign was not available
-        if (!chunkResult) {
+        if (!chunkResult && !allChunkFilesSkippedLocally) {
           const formData = new FormData();
           for (const att of chunk) {
             const blob = new Blob([att.mediaBuffer as unknown as BlobPart], { type: att.mimetype });
@@ -1394,6 +1408,10 @@ export class WhatsAppAgentService {
             configUrl: result.configUrl,
             documents: result.documents || (result.document ? [result.document] : []),
           };
+        }
+
+        if (!chunkResult) {
+          continue;
         }
 
         chunkResults.push(chunkResult);

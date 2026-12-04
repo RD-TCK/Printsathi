@@ -285,6 +285,10 @@ export const faqItems: FaqItem[] = [
     "What does it cost after the trial?",
     "Start with ₹100 for a full 7-day trial, then continue for ₹699/month or ₹7,499/year with unlimited orders and automatic updates.",
   ],
+  [
+    "Is Printiva the same as Printsathi (or PrintSaathi)?",
+    "Yes. Printiva (printiva.co.in) is the official brand name for what was previously called Printsathi / PrintSaathi. All QR ordering workflows, Razorpay UPI checks, and Windows Desktop Agent installers run seamlessly under Printiva.",
+  ],
 ];
 
 /* ─── 4-Step workflow ─── */

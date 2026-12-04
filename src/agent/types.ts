@@ -105,6 +105,7 @@ export interface AgentStatusSnapshot {
     totalPagesSubmitted: number;
   };
   recentLogs: LogEntry[];
+  updateStatus?: DesktopUpdateStatus;
   activeDispatches?: Array<{
     orderId: string;
     jobId: string;
@@ -113,4 +114,13 @@ export interface AgentStatusSnapshot {
     totalPages: number;
     isColorPrinter?: boolean;
   }>;
+}
+
+export interface DesktopUpdateStatus {
+  status: "idle" | "checking" | "available" | "downloading" | "downloaded" | "installing" | "error";
+  version?: string;
+  percent?: number;
+  message?: string;
+  canInstallNow?: boolean;
+  checkedAt?: string;
 }

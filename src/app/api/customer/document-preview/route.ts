@@ -6,7 +6,7 @@ import { z } from "zod";
 import sharp from "sharp";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { hashGuestOrderToken } from "@/lib/guest-order";
-import { extractImageFromPdf, renderPdfFirstPage } from "@/lib/pdf-preview";
+import { renderPdfPage } from "@/lib/pdf-preview";
 
 export const runtime = "nodejs";
 
@@ -15,6 +15,7 @@ const QuerySchema = z.object({
   orderId: z.string().uuid(),
   accessToken: z.string().min(10),
   w: z.coerce.number().min(60).max(2000).optional(),
+  page: z.coerce.number().int().min(1).max(2000).optional(),
 });
 
 const imageExtensions = new Set([
@@ -119,6 +120,7 @@ export async function GET(request: Request) {
     orderId: url.searchParams.get("orderId"),
     accessToken: url.searchParams.get("accessToken") || url.searchParams.get("token"),
     w: url.searchParams.get("w") || undefined,
+    page: url.searchParams.get("page") || undefined,
   });
 
   if (!parsed.success) {
@@ -161,15 +163,18 @@ export async function GET(request: Request) {
   const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : "";
   const isImageDoc = imageExtensions.has(ext) || Boolean(doc.original_filename.match(/^(photo_|image_)/i));
 
-  // 1. First, check if high-fidelity preview_v2.jpg exists in storage
-  const standardPreviewV2Path = `shops/${order.shop_id}/orders/${orderId}/documents/${documentId}/preview_v2.jpg`;
-  const legacyPreviewV2Path = doc.storage_path.replace(/source\.pdf$/, "preview_v2.jpg");
+  const pageNum = Math.max(1, Math.min(doc.page_count || 2000, parsed.data.page ?? 1));
+  const cacheFilename = pageNum === 1 ? "preview_v2.jpg" : `preview_p${pageNum}.jpg`;
+
+  // 1. First, check if cached page preview exists in storage
+  const standardPreviewV2Path = `shops/${order.shop_id}/orders/${orderId}/documents/${documentId}/${cacheFilename}`;
+  const legacyPreviewV2Path = doc.storage_path.replace(/source\.pdf$/, cacheFilename);
   const previewV2Path = doc.storage_path.startsWith("local://") ? standardPreviewV2Path : legacyPreviewV2Path;
 
   let { data: previewBlob } = await client.storage.from("print-documents").download(previewV2Path);
 
-  // If not found and the document is a local/WhatsApp document, check agent's preview.jpg
-  if ((!previewBlob || previewBlob.size === 0) && doc.storage_path.startsWith("local://")) {
+  // For page 1, check preview.jpg across ALL uploads (cloud-normalized and local/WhatsApp)
+  if (pageNum === 1 && (!previewBlob || previewBlob.size === 0)) {
     const standardPreviewPath = `shops/${order.shop_id}/orders/${orderId}/documents/${documentId}/preview.jpg`;
     const { data: agentBlob } = await client.storage.from("print-documents").download(standardPreviewPath);
     if (agentBlob && agentBlob.size > 0) {
@@ -214,7 +219,7 @@ export async function GET(request: Request) {
       if (pathToRead) {
         try {
           const pdfBuf = fs.readFileSync(pathToRead);
-          const rendered = await renderPdfFirstPage(pdfBuf, targetWidth || 800);
+          const rendered = await renderPdfPage(pdfBuf, pageNum, targetWidth || 800);
           if (rendered?.buffer) {
             // Opportunistically upload to Supabase Storage so subsequent remote/mobile requests find it instantly
             void client.storage
@@ -281,7 +286,7 @@ export async function GET(request: Request) {
     });
     const headers = new Headers();
     headers.set("Content-Type", "image/svg+xml");
-    headers.set("Cache-Control", "public, max-age=300");
+    headers.set("Cache-Control", "private, max-age=300");
     headers.set("Access-Control-Allow-Origin", "*");
     return new NextResponse(svg, {
       status: 200,
@@ -299,7 +304,7 @@ export async function GET(request: Request) {
   // fall back to rendering the PDF page via sharp so we always serve a real preview instead
   // of the SVG placeholder card.
   if (isImageDoc || doc.mime_type === "application/pdf" || doc.storage_path.endsWith(".pdf")) {
-    const rendered = await renderPdfFirstPage(buffer, targetWidth || 900);
+    const rendered = await renderPdfPage(buffer, pageNum, targetWidth || 900);
     if (rendered?.buffer) {
       // Opportunistically cache preview_v2.jpg for instant subsequent requests
       void client.storage
@@ -329,7 +334,7 @@ export async function GET(request: Request) {
     const { buffer: optimizedBuffer, mimeType } = await optimizePreviewImage(buffer, targetWidth);
     const headers = new Headers();
     headers.set("Content-Type", mimeType);
-    headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+    headers.set("Cache-Control", "private, max-age=86400, stale-while-revalidate=604800");
     headers.set("Access-Control-Allow-Origin", "*");
     headers.set("Content-Disposition", `inline; filename="${encodeURIComponent(doc.original_filename)}"`);
 
@@ -348,7 +353,7 @@ export async function GET(request: Request) {
   });
   const headers = new Headers();
   headers.set("Content-Type", "image/svg+xml");
-  headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+  headers.set("Cache-Control", "private, max-age=86400, stale-while-revalidate=604800");
   headers.set("Access-Control-Allow-Origin", "*");
   return new NextResponse(svg, {
     status: 200,

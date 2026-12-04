@@ -13,6 +13,7 @@ export const maxDuration = 60;
 const counterOrderSchema = z.object({
   shopIdentifier: z.string().min(1),
   accessToken: z.string().min(20),
+  customerPhone: z.string().trim().max(20).optional(),
   configurations: z.array(configurationSchema).min(1).max(10),
 });
 
@@ -356,6 +357,10 @@ export async function POST(request: Request) {
   }
 
   // 6. Update order with 1-hour expiry and token number
+  const cleanCustomerPhone = parsed.data.customerPhone?.replace(/[^\d+\-\s()]/g, "").trim().slice(0, 20) || "";
+  const pricingSnapshot = cleanCustomerPhone
+    ? { rules: pricing.pricingRuleSnapshot, customer_phone: cleanCustomerPhone }
+    : pricing.pricingRuleSnapshot;
   const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString(); // 1 hour validity
   const { error: orderUpdateError } = await client
     .from("orders")
@@ -368,7 +373,7 @@ export async function POST(request: Request) {
       total_pages: pricing.colorPages + pricing.blackAndWhitePages,
       color_pages: pricing.colorPages,
       black_and_white_pages: pricing.blackAndWhitePages,
-      pricing_snapshot: pricing.pricingRuleSnapshot,
+      pricing_snapshot: pricingSnapshot,
       pricing_calculated_at: new Date().toISOString(),
     })
     .eq("id", orderId)

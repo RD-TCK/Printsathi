@@ -2,7 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import os from "node:os";
-import type { AgentConfig, AgentStatusSnapshot, ClaimedJob, DiscoveredPrinter } from "./types";
+import type { AgentConfig, AgentStatusSnapshot, ClaimedJob, DesktopUpdateStatus, DiscoveredPrinter } from "./types";
 import { clearConfig, isConfigPaired, loadConfig, saveConfig, getDocumentCacheDirectory, cleanDocumentCache } from "./config";
 import { AgentApiClient } from "./client";
 import { discoverWindowsPrinters, findBestPrinterForJob, findDefaultPrinter, isPhysicalPrinter } from "./printer-discovery";
@@ -18,6 +18,7 @@ import {
 } from "./print-executor";
 import { logger } from "./logger";
 import { whatsAppAgent } from "./whatsapp";
+import { shutdownWin32SpoolerBridge } from "./win32-spooler";
 import { createClient, SupabaseClient, RealtimeChannel } from "@supabase/supabase-js";
 
 interface PrecacheQueueOrder {
@@ -111,6 +112,8 @@ export class AgentDaemon {
   private pendingCompletionRetries: Map<string, number> = new Map();
   private forcedOrderIds: Set<string> = new Set();
   private approvingOrderIds: Set<string> = new Set();
+  private updateState: DesktopUpdateStatus = { status: "idle" };
+  private installUpdateHandler: (() => Promise<boolean> | boolean) | null = null;
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private pollTimeout: NodeJS.Timeout | null = null;
@@ -131,6 +134,107 @@ export class AgentDaemon {
   constructor() {
     this.config = loadConfig();
     this.client = new AgentApiClient(this.config.serverUrl, this.config.agentToken);
+    this.loadPendingCompletionsFromDisk();
+  }
+
+  private getPendingCompletionsPath(): string | null {
+    try {
+      const cacheDir = typeof getDocumentCacheDirectory === "function" ? getDocumentCacheDirectory() : "";
+      if (!cacheDir) return null;
+      return path.join(path.dirname(cacheDir), "pending-completions.json");
+    } catch {
+      return null;
+    }
+  }
+
+  private loadPendingCompletionsFromDisk(): void {
+    try {
+      const filePath = this.getPendingCompletionsPath();
+      if (!filePath || typeof fs.existsSync !== "function" || typeof fs.readFileSync !== "function") return;
+      if (!fs.existsSync(filePath)) return;
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) {
+          if (typeof id === "string" && id) this.pendingCompletionJobIds.add(id);
+        }
+      }
+    } catch {
+      // Ignore corrupt or missing persistence file
+    }
+  }
+
+  private savePendingCompletionsToDisk(): void {
+    try {
+      const filePath = this.getPendingCompletionsPath();
+      if (!filePath || typeof fs.writeFileSync !== "function") return;
+      const dir = path.dirname(filePath);
+      if (typeof fs.existsSync === "function" && !fs.existsSync(dir) && typeof fs.mkdirSync === "function") {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(filePath, JSON.stringify(Array.from(this.pendingCompletionJobIds)), "utf8");
+    } catch {
+      // Ignore write failures cleanly (including test mocks)
+    }
+  }
+
+  private cleanTempDownloadsDir(): void {
+    try {
+      const tempDir = path.join(os.tmpdir(), "printsaathi_downloads");
+      if (typeof fs.existsSync !== "function" || typeof fs.readdirSync !== "function") return;
+      if (!fs.existsSync(tempDir)) return;
+      const now = Date.now();
+      for (const file of fs.readdirSync(tempDir)) {
+        try {
+          const fp = path.join(tempDir, file);
+          const stat = fs.statSync(fp);
+          if (stat.isFile() && now - stat.mtimeMs > 15 * 60 * 1000) {
+            fs.unlinkSync(fp);
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  public isIdleForUpdate(): boolean {
+    return (
+      !this.isProcessingJob &&
+      this.activeOrderDispatches === 0 &&
+      this.activeDispatches.size === 0 &&
+      this.activePrintingPrinters.size === 0 &&
+      this.reservedDuplexPrinters.size === 0 &&
+      this.pendingCompletionJobIds.size === 0
+    );
+  }
+
+  public setUpdateStatus(next: DesktopUpdateStatus): void {
+    this.updateState = { ...next };
+  }
+
+  public setInstallUpdateHandler(handler: (() => Promise<boolean> | boolean) | null): void {
+    this.installUpdateHandler = handler;
+  }
+
+  public getUpdateStatus(): DesktopUpdateStatus {
+    return {
+      ...this.updateState,
+      canInstallNow: this.isIdleForUpdate(),
+    };
+  }
+
+  public async requestInstallUpdate(): Promise<{ ok: boolean; deferred?: boolean; reason?: string }> {
+    if (!this.isIdleForUpdate()) {
+      return {
+        ok: false,
+        deferred: true,
+        reason: "A print job or completion report is currently active. Please wait until all printers are idle.",
+      };
+    }
+    if (!this.installUpdateHandler) {
+      return { ok: false, reason: "Updater is only active in the installed desktop app." };
+    }
+    this.updateState = { ...this.updateState, status: "installing", message: "Restarting to install update..." };
+    const started = await this.installUpdateHandler();
+    return started ? { ok: true } : { ok: false, reason: "Could not start installer restart." };
   }
 
   async start(): Promise<void> {
@@ -157,11 +261,17 @@ export class AgentDaemon {
 
     cleanDocumentCache();
     cleanSpoolDirectory();
+    this.cleanTempDownloadsDir();
 
+    let maintenanceTicks = 0;
     this.discoveryTimer = setInterval(async () => {
       if (this.discovering) return;
-      cleanDocumentCache();
-      cleanSpoolDirectory();
+      maintenanceTicks += 1;
+      if (maintenanceTicks % 10 === 0) {
+        cleanDocumentCache();
+        cleanSpoolDirectory();
+        this.cleanTempDownloadsDir();
+      }
 
       await this.refreshPrinters();
       const currentSignature = JSON.stringify(
@@ -208,6 +318,7 @@ export class AgentDaemon {
       this.jobsChannel = null;
     }
     whatsAppAgent.stop();
+    shutdownWin32SpoolerBridge();
     logger.info("Printiva Windows Desktop Agent stopped.");
   }
 
@@ -813,6 +924,10 @@ export class AgentDaemon {
   }
 
   private async runAdaptivePollCycle(): Promise<void> {
+    if (this.pollTimeout) {
+      clearTimeout(this.pollTimeout);
+      this.pollTimeout = null;
+    }
     if (!this.isRunning || !isConfigPaired(this.config)) return;
     if (this.isPollRunning) {
       this.hasPendingWakeup = true;
@@ -822,6 +937,8 @@ export class AgentDaemon {
     const maxConcurrentOrders = Math.min(hardwareCap, Math.max(1, this.getOnlinePhysicalPrinters().length));
     if (this.activeOrderDispatches >= maxConcurrentOrders || (this.activeOrderDispatches > 0 && !this.hasIdlePhysicalPrinter())) {
       this.hasPendingWakeup = true;
+      // Always reschedule a safety poll timer so background polling can never stall permanently when busy
+      this.scheduleNextPoll(1500);
       return;
     }
 
@@ -1322,6 +1439,27 @@ export class AgentDaemon {
               );
               resolvedItems.push(...resolvedSlots);
 
+              // Resolve manual duplex state BEFORE reportSubmit & reserve printer so crash recovery & step-2 match cleanly
+              for (const rItem of resolvedItems) {
+                const rDoubleSided = (rItem.job.pagesConfig || []).some((c) => c.sideMode === "double_sided");
+                if (
+                  rDoubleSided &&
+                  targetPrinter.capabilities?.duplexSupport !== true &&
+                  (!rItem.job.duplexStep || rItem.job.duplexStep === "none")
+                ) {
+                  rItem.job.duplexStep = "odd";
+                  const pKey = targetPrinterName.toLowerCase();
+                  this.reservedDuplexPrinters.set(pKey, {
+                    orderId: rItem.job.orderId,
+                    jobId: rItem.job.id,
+                    printerName: targetPrinterName,
+                    reservedAt: Date.now(),
+                  });
+                  this.orderToReservedPrinter.set(rItem.job.orderId, pKey);
+                  this.orderToReservedPrinter.set(rItem.job.id, pKey);
+                }
+              }
+
               await Promise.all(
                 printerJobs.map((pJob) => {
                   return this.client.reportSubmit(pJob.id, targetPrinterName, pJob.duplexStep);
@@ -1342,10 +1480,6 @@ export class AgentDaemon {
               if (needsManualDuplexIndividually) {
                 for (let idx = 0; idx < resolvedItems.length; idx++) {
                   const rItem = resolvedItems[idx];
-                  const rDoubleSided = (rItem.job.pagesConfig || []).some((c) => c.sideMode === "double_sided");
-                  if (rDoubleSided && targetPrinter.capabilities?.duplexSupport !== true && (!rItem.job.duplexStep || rItem.job.duplexStep === "none")) {
-                    rItem.job.duplexStep = "odd";
-                  }
                   const singleRes = await prepareAndPrintDocument(rItem.sourcePath, rItem.job, targetPrinterName, undefined, {
                     includeSeparatorPage: shouldIncludeSeparator && idx === resolvedItems.length - 1,
                     discoveredPrinter: targetPrinter,
@@ -1353,43 +1487,66 @@ export class AgentDaemon {
                   if (!singleRes.success) {
                     throw new Error(singleRes.errorMessage || "Print submission failed.");
                   }
+                  if (rItem.job.duplexStep === "even") {
+                    const pKey = targetPrinterName.toLowerCase();
+                    this.reservedDuplexPrinters.delete(pKey);
+                    this.orderToReservedPrinter.delete(rItem.job.orderId);
+                    this.orderToReservedPrinter.delete(rItem.job.id);
+                  }
                   batchPagesSubmitted += singleRes.pagesSubmitted;
                 }
               } else {
-                // Cap per-batch PDF assembly to 15 documents so massive multi-photo orders never exhaust V8 RAM on 4GB i3 PCs
-                const MAX_DOCS_PER_BATCH_CHUNK = 15;
-                for (let chunkStart = 0; chunkStart < resolvedItems.length; chunkStart += MAX_DOCS_PER_BATCH_CHUNK) {
-                  const chunk = resolvedItems.slice(chunkStart, chunkStart + MAX_DOCS_PER_BATCH_CHUNK);
-                  const isFinalChunk = chunkStart + MAX_DOCS_PER_BATCH_CHUNK >= resolvedItems.length;
-                  const batchResult = await prepareAndPrintBatch(
-                    chunk.map((item) => ({ sourcePath: item.sourcePath, job: item.job })),
-                    targetPrinterName,
-                    {
-                      includeSeparatorPage: shouldIncludeSeparator && isFinalChunk,
-                      discoveredPrinter: targetPrinter,
-                    },
-                  );
-
-                  if (!batchResult.success) {
-                    throw new Error(batchResult.errorMessage || "Print submission failed.");
+                // Partition printer batch by (paperSize, sideMode) so mixed A4/A3 or 1-sided/2-sided jobs never share incompatible settings
+                const subBatches: Array<{ key: string; items: typeof resolvedItems }> = [];
+                for (const rItem of resolvedItems) {
+                  const firstCfg = rItem.job.pagesConfig?.[0];
+                  const paperKey = (firstCfg?.paperSize || "a4").toLowerCase();
+                  const hasDuplexCfg = (rItem.job.pagesConfig || []).some((c) => c.sideMode === "double_sided");
+                  const subKey = `${paperKey}::${hasDuplexCfg ? "duplex" : "simplex"}`;
+                  const lastSub = subBatches[subBatches.length - 1];
+                  if (lastSub && lastSub.key === subKey) {
+                    lastSub.items.push(rItem);
+                  } else {
+                    subBatches.push({ key: subKey, items: [rItem] });
                   }
-                  batchPagesSubmitted += batchResult.pagesSubmitted;
+                }
+
+                // Cap each chunk to 15 documents so massive multi-photo orders never exhaust V8 RAM on 4GB i3 PCs
+                const MAX_DOCS_PER_BATCH_CHUNK = 15;
+                for (let sIdx = 0; sIdx < subBatches.length; sIdx++) {
+                  const subItems = subBatches[sIdx].items;
+                  const isFinalSubBatch = sIdx === subBatches.length - 1;
+                  for (let chunkStart = 0; chunkStart < subItems.length; chunkStart += MAX_DOCS_PER_BATCH_CHUNK) {
+                    const chunk = subItems.slice(chunkStart, chunkStart + MAX_DOCS_PER_BATCH_CHUNK);
+                    const isFinalChunk = isFinalSubBatch && chunkStart + MAX_DOCS_PER_BATCH_CHUNK >= subItems.length;
+                    const batchResult = await prepareAndPrintBatch(
+                      chunk.map((item) => ({ sourcePath: item.sourcePath, job: item.job })),
+                      targetPrinterName,
+                      {
+                        includeSeparatorPage: shouldIncludeSeparator && isFinalChunk,
+                        discoveredPrinter: targetPrinter,
+                      },
+                    );
+
+                    if (!batchResult.success) {
+                      throw new Error(batchResult.errorMessage || "Print submission failed.");
+                    }
+                    batchPagesSubmitted += batchResult.pagesSubmitted;
+                  }
                 }
               }
 
               if (process.platform === "win32" || os.platform() === "win32") {
                 logger.info(
-                  `Continuous print (${printerJobs.length} docs) spooled to "${targetPrinterName}". Monitoring queue in background...`,
+                  `Continuous print (${printerJobs.length} docs) spooled to "${targetPrinterName}". Waiting for spooler acceptance...`,
                 );
-                void (async () => {
-                  try {
-                    await waitForPhysicalPrintCompletion(targetPrinterName, 60000);
-                  } catch (bgErr) {
-                    logger.warn(`Spooler queue background wait notice:`, {
-                      error: bgErr instanceof Error ? bgErr.message : String(bgErr),
-                    });
-                  }
-                })();
+                const spoolWait = await waitForPhysicalPrintCompletion(targetPrinterName, 25000).catch(() => ({
+                  completed: false,
+                  durationMs: 0,
+                }));
+                if ("errorFlags" in spoolWait && spoolWait.errorFlags) {
+                  throw new Error(`Printer "${targetPrinterName}" reported hardware error: ${spoolWait.errorFlags}`);
+                }
               }
 
               for (const pJob of printerJobs) {
@@ -1397,10 +1554,12 @@ export class AgentDaemon {
                 try {
                   await this.client.reportComplete(pJob.id);
                   this.pendingCompletionJobIds.delete(pJob.id);
+                  this.savePendingCompletionsToDisk();
                   this.updateJobPrinterStatus(pJob.id, "completed");
                   logger.info(`Job #${pJob.id.slice(0, 8)} reported as physically COMPLETED to server.`);
                 } catch (compErr) {
                   this.pendingCompletionJobIds.add(pJob.id);
+                  this.savePendingCompletionsToDisk();
                   this.updateJobPrinterStatus(pJob.id, "completed");
                   logger.warn(`Could not report job #${pJob.id.slice(0, 8)} completed (queued for auto-retry):`, {
                     error: compErr instanceof Error ? compErr.message : String(compErr),
@@ -1597,8 +1756,8 @@ export class AgentDaemon {
         isLocalCacheHit = resolved.isLocalCacheHit;
 
         const firstPrinterName = printableParts[0]?.printer?.name;
-        submissionStarted = true;
         await this.client.reportSubmit(job.id, firstPrinterName, job.duplexStep);
+        submissionStarted = true;
 
         let pagesSubmitted = 0;
         for (let i = 0; i < printableParts.length; i++) {
@@ -1656,20 +1815,18 @@ export class AgentDaemon {
           }
         }
 
-        // Monitor physical printer in background so daemon and UI unblock immediately!
+        // Wait briefly for Windows Spooler confirmation & hardware fault check before marking COMPLETED
         const lastPrinterName = printableParts[printableParts.length - 1]?.printer?.name || firstPrinterName;
         if (lastPrinterName && (process.platform === "win32" || os.platform() === "win32")) {
           if (job.isLastJobForOrder !== false) {
-            logger.info(`Dispatched to "${lastPrinterName}". Monitoring physical printing in background...`);
-            void (async () => {
-              try {
-                await waitForPhysicalPrintCompletion(lastPrinterName, 60000);
-              } catch (bgErr) {
-                logger.warn(`Spooler queue background wait notice:`, {
-                  error: bgErr instanceof Error ? bgErr.message : String(bgErr),
-                });
-              }
-            })();
+            logger.info(`Dispatched to "${lastPrinterName}". Checking physical spooler completion...`);
+            const spoolWait = await waitForPhysicalPrintCompletion(lastPrinterName, 25000).catch(() => ({
+              completed: false,
+              durationMs: 0,
+            }));
+            if ("errorFlags" in spoolWait && spoolWait.errorFlags) {
+              throw new Error(`Printer "${lastPrinterName}" reported hardware error: ${spoolWait.errorFlags}`);
+            }
           } else {
             logger.info(
               `Job #${job.id.slice(0, 8)} is an intermediate job in order batch; skipping spooler queue wait to maintain continuous printing.`,
@@ -1683,10 +1840,12 @@ export class AgentDaemon {
             try {
               await this.client.reportComplete(job.id);
               this.pendingCompletionJobIds.delete(job.id);
+              this.savePendingCompletionsToDisk();
               this.updateJobPrinterStatus(job.id, "completed");
               logger.info(`Job #${job.id.slice(0, 8)} reported as physically COMPLETED to server.`);
             } catch (compErr) {
               this.pendingCompletionJobIds.add(job.id);
+              this.savePendingCompletionsToDisk();
               this.updateJobPrinterStatus(job.id, "completed");
               logger.warn(`Could not report job #${job.id.slice(0, 8)} completed to server (queued for auto-retry):`, {
                 error: compErr instanceof Error ? compErr.message : String(compErr),
@@ -1758,6 +1917,10 @@ export class AgentDaemon {
       if (this.activeOrderDispatches === 0) {
         this.currentJob = null;
         this.drainPresliceQueue();
+        if (this.hasPendingWakeup && !this.isPollRunning && this.isRunning && isConfigPaired(this.config)) {
+          this.hasPendingWakeup = false;
+          this.scheduleNextPoll(0);
+        }
       }
       this.wakeNextExecutionWaiter();
     }
@@ -1785,18 +1948,39 @@ export class AgentDaemon {
     jobId: string;
     pagesConfig: ClaimedJob["pagesConfig"];
     duplexStep?: "odd" | "even" | "all" | "none";
+    includeSeparatorPage: boolean;
+    isHardwareDuplex: boolean;
   }> = [];
   private activePresliceCount = 0;
 
   private enqueuePreslice(
     targetPath: string,
-    matchingJob: { id?: string; pagesConfig?: ClaimedJob["pagesConfig"]; duplexStep?: "odd" | "even" | "all" | "none" } | null,
+    matchingJob: {
+      id?: string;
+      pagesConfig?: ClaimedJob["pagesConfig"];
+      duplexStep?: "odd" | "even" | "all" | "none";
+      isLastJobForOrder?: boolean;
+    } | null,
   ): void {
     if (!matchingJob?.id || !matchingJob?.pagesConfig?.length) return;
-    const key = `${matchingJob.id}:${matchingJob.duplexStep || "none"}`;
+    const includeSeparatorPage =
+      matchingJob.duplexStep !== "odd" &&
+      this.config.enableSeparatorPage !== false &&
+      matchingJob.isLastJobForOrder !== false;
+    const isHardwareDuplex = Boolean(
+      matchingJob.duplexStep === "all" ||
+        (matchingJob.pagesConfig.some((c) => c.sideMode === "double_sided") &&
+          this.discoveredPrinters.some((p) => !p.isDisabled && p.status !== "offline" && p.capabilities?.duplexSupport === true)),
+    );
+    const key = `${matchingJob.id}:${matchingJob.duplexStep || "none"}:${includeSeparatorPage ? "sep" : "nosep"}:${isHardwareDuplex ? "hw" : "s"}`;
     if (this.preslicingJobKeys.has(key) || this.presliceQueue.length >= 60) return;
 
-    const preslicedPath = getPreslicedSpoolPath(matchingJob.id, matchingJob.duplexStep);
+    const preslicedPath = getPreslicedSpoolPath(
+      matchingJob.id,
+      matchingJob.duplexStep,
+      includeSeparatorPage,
+      isHardwareDuplex,
+    );
     if (fs.existsSync(preslicedPath) && fs.statSync(preslicedPath).size > 0) return;
 
     this.preslicingJobKeys.add(key);
@@ -1805,6 +1989,8 @@ export class AgentDaemon {
       jobId: matchingJob.id,
       pagesConfig: matchingJob.pagesConfig,
       duplexStep: matchingJob.duplexStep,
+      includeSeparatorPage,
+      isHardwareDuplex,
     });
     this.drainPresliceQueue();
   }
@@ -1822,10 +2008,12 @@ export class AgentDaemon {
       const item = this.presliceQueue.shift();
       if (!item) break;
       this.activePresliceCount++;
-      const key = `${item.jobId}:${item.duplexStep || "none"}`;
+      const key = `${item.jobId}:${item.duplexStep || "none"}:${item.includeSeparatorPage ? "sep" : "nosep"}:${item.isHardwareDuplex ? "hw" : "s"}`;
 
       void presliceJobDocument(item.targetPath, item.jobId, item.pagesConfig, {
         duplexStep: item.duplexStep,
+        includeSeparatorPage: item.includeSeparatorPage,
+        isHardwareDuplex: item.isHardwareDuplex,
       })
         .catch(() => {})
         .finally(() => {
@@ -2070,6 +2258,7 @@ export class AgentDaemon {
       enableSeparatorPage: this.config.enableSeparatorPage !== false,
       stats: { ...this.stats },
       recentLogs: logger.getRecentLogs(),
+      updateStatus: this.getUpdateStatus(),
     };
   }
 

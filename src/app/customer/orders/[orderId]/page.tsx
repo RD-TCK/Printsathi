@@ -13,6 +13,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { createSupabaseServerClient, getCurrentUser } from "@/lib/supabase/server";
+import { ReprintOrderButton } from "@/components/reprint-order-button";
 
 export const dynamic = "force-dynamic";
 
@@ -439,6 +440,21 @@ export default async function OrderDetailPage({ params }: Props) {
               {shop.phone && <p className="mt-1 text-xs text-slate-500">📞 {shop.phone}</p>}
             </div>
           )}
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm flex flex-col gap-2">
+            <h2 className="text-sm font-bold text-slate-900">Quick Actions</h2>
+            <ReprintOrderButton
+              orderId={order.id}
+              publicOrderId={order.public_id}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 transition cursor-pointer"
+            />
+            <Link
+              href={`/track?id=${encodeURIComponent(order.public_id || order.id)}`}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 transition"
+            >
+              Live Track Order
+            </Link>
+          </div>
         </div>
       </div>
     </div>

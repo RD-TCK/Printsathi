@@ -238,23 +238,40 @@ export async function POST(request: Request) {
 
       let claimedJobsList: NonNullable<typeof candidateJobs> = [];
       if (candidateJobs && candidateJobs.length > 0) {
-        const candidateIds = candidateJobs.map((j) => j.id);
-        const { data: claimedRows } = await adminClient
-          .from("print_jobs")
-          .update({
-            status: "claimed",
-            claimed_by_agent_id: agentAuth.agent.id,
-            claimed_at: nowIso,
-            claim_expires_at: expiresAt,
-            failure_reason: null,
-            updated_at: nowIso,
-          })
-          .in("id", candidateIds)
-          .eq("status", "queued")
-          .select("id");
+        const claimUpdates = await Promise.all(
+          candidateJobs.map(async (job) => {
+            const nextAttempts = (job.print_attempts || 0) + 1;
+            const { data: claimedRow } = await adminClient
+              .from("print_jobs")
+              .update({
+                status: "claimed",
+                claimed_by_agent_id: agentAuth.agent.id,
+                claimed_at: nowIso,
+                claim_expires_at: expiresAt,
+                print_attempts: nextAttempts,
+                failure_reason: null,
+                updated_at: nowIso,
+              })
+              .eq("id", job.id)
+              .eq("status", "queued")
+              .select("id")
+              .maybeSingle();
+            return claimedRow ? { ...job, print_attempts: nextAttempts } : null;
+          }),
+        );
 
-        const claimedIdSet = new Set((claimedRows || []).map((r) => r.id));
-        claimedJobsList = candidateJobs.filter((j) => claimedIdSet.has(j.id));
+        claimedJobsList = claimUpdates.filter((row): row is NonNullable<typeof row> => row !== null);
+
+        if (claimedJobsList.length > 0) {
+          await adminClient
+            .from("desktop_agents")
+            .update({
+              current_job_id: claimedJobsList[0].id,
+              last_heartbeat_at: nowIso,
+              status: "printing",
+            })
+            .eq("id", agentAuth.agent.id);
+        }
       }
 
       if (claimedJobsList.length > 0) {
@@ -326,11 +343,12 @@ export async function POST(request: Request) {
             totalPages: job.total_pages,
             totalAmount: Number(job.total_amount),
             currency: job.currency,
-            printAttempts: (job.print_attempts || 0) + 1,
+            printAttempts: job.print_attempts || 1,
             maxAttempts: job.max_attempts || 3,
             claimedAt: new Date().toISOString(),
             claimExpiresAt: expiresAt,
             defaultPrinter: defaultPrinter?.name || null,
+            requiredPrinterName: job.duplex_printer_name || null,
             duplexPrinterName: job.duplex_printer_name || null,
             duplexStep: job.duplex_step || targetDuplexStep,
             document: {

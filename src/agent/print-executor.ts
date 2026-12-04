@@ -8,42 +8,61 @@ import { discoverWindowsPrinters, isPhysicalPrinter } from "./printer-discovery"
 import { PDFDocument } from "pdf-lib";
 import type { ClaimedJob, DiscoveredPrinter } from "./types";
 import { logger } from "./logger";
+import { getQueueSnapshotViaBridge, wakePrinterViaBridge } from "./win32-spooler";
 
 const execFileAsync = promisify(execFile);
 
 import { getConfigDirectory } from "./config";
 
 function rendererPath(): string {
-  const bundled = path
-    .join(path.dirname(require.resolve("pdf-to-printer")), "SumatraPDF-3.4.6-32.exe")
+  const unpackedAgentExe = path
+    .join(__dirname, "SumatraPDF.exe")
     .replace(/app\.asar([\\/])/, "app.asar.unpacked$1");
+  if (fs.existsSync(unpackedAgentExe)) {
+    return unpackedAgentExe;
+  }
 
-  if (fs.existsSync(bundled)) {
-    return bundled;
+  const localAgentExe = path.join(__dirname, "SumatraPDF.exe");
+  if (fs.existsSync(localAgentExe)) {
+    return localAgentExe;
+  }
+
+  try {
+    const bundled = path
+      .join(path.dirname(require.resolve("pdf-to-printer")), "SumatraPDF-3.4.6-32.exe")
+      .replace(/app\.asar([\\/])/, "app.asar.unpacked$1");
+    if (fs.existsSync(bundled)) {
+      return bundled;
+    }
+  } catch {
+    // pdf-to-printer binary may be excluded when dist/agent/SumatraPDF.exe is unpacked directly
   }
 
   // Use permanent bin directory in AppData (avoids %TEMP% dropper flags from antivirus scanners)
   const binDir = path.join(getConfigDirectory(), "bin");
   const permanentExe = path.join(binDir, "SumatraPDF.exe");
 
-  // pkg assets live in a virtual filesystem and must be extracted before execution.
-  if ((process as NodeJS.Process & { pkg?: unknown }).pkg) {
-    if (!fs.existsSync(binDir)) {
-      fs.mkdirSync(binDir, { recursive: true });
-    }
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const expectedBuffer = Buffer.from(require("./renderer-data.json").base64, "base64");
-    if (!fs.existsSync(permanentExe) || fs.statSync(permanentExe).size !== expectedBuffer.length) {
-      fs.writeFileSync(permanentExe, expectedBuffer);
-    }
-    return permanentExe;
-  }
-
   if (fs.existsSync(permanentExe)) {
     return permanentExe;
   }
 
-  return bundled;
+  if ((process as NodeJS.Process & { pkg?: unknown }).pkg) {
+    try {
+      if (!fs.existsSync(binDir)) {
+        fs.mkdirSync(binDir, { recursive: true });
+      }
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const expectedBuffer = Buffer.from(require("./renderer-data.json").base64, "base64");
+      if (!fs.existsSync(permanentExe) || fs.statSync(permanentExe).size !== expectedBuffer.length) {
+        fs.writeFileSync(permanentExe, expectedBuffer);
+      }
+      return permanentExe;
+    } catch {
+      // ignore optional fallback
+    }
+  }
+
+  return permanentExe;
 }
 
 export function checkPrintBackend(): { bytes: number; sha256: string } {
@@ -97,6 +116,15 @@ export async function wakeWindowsPrinter(printerName: string, force = false): Pr
   lastPrinterWakeupTime.set(key, now);
 
   try {
+    // Fast Path: resume queue & clear WorkOffline via resident Win32 spooler bridge
+    const bridgeResult = await wakePrinterViaBridge(printerName);
+    if (bridgeResult) {
+      if (bridgeResult.includes("WOKE")) {
+        logger.info(`Wake-up signal sent to printer "${printerName}": reset WorkOffline and unpaused spooler queue.`);
+      }
+      return bridgeResult.includes("WOKE") || bridgeResult.includes("READY");
+    }
+
     const escaped = printerName.replace(/'/g, "''");
     const script = `
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
@@ -230,6 +258,7 @@ export function resetPrinterSpoolQueue(printerName?: string): void {
 
 const QUEUE_COUNTS_CACHE_TTL_MS = 2000;
 let cachedQueueCounts: Record<string, number> = {};
+let cachedQueueErrors: Record<string, string> = {};
 let lastQueueCountsFetchedAt = 0;
 let inFlightQueueCounts: Promise<Record<string, number>> | null = null;
 
@@ -247,6 +276,15 @@ export async function getPrinterQueueCount(printerName: string, forceRefresh = f
 
 async function fetchPrinterQueueCountsSnapshot(): Promise<Record<string, number>> {
   try {
+    // Fast Path: Query live Win32 EnumPrinters cJobs + Status flags via persistent bridge (<10ms)
+    const bridgeSnap = await getQueueSnapshotViaBridge();
+    if (bridgeSnap) {
+      cachedQueueCounts = bridgeSnap.counts || {};
+      cachedQueueErrors = bridgeSnap.errored || {};
+      lastQueueCountsFetchedAt = Date.now();
+      return { ...cachedQueueCounts };
+    }
+
     const script = `
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 $jobs = Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue
@@ -318,7 +356,7 @@ interface SharedMonitorEntry {
   printerName: string;
   startedAt: number;
   deadline: number;
-  resolves: Array<(result: { completed: boolean; durationMs: number }) => void>;
+  resolves: Array<(result: { completed: boolean; durationMs: number; errorFlags?: string }) => void>;
 }
 
 const activeQueueMonitors = new Map<string, SharedMonitorEntry>();
@@ -333,7 +371,13 @@ async function pollSharedQueueMonitors(): Promise<void> {
     const now = Date.now();
     for (const [key, entry] of Array.from(activeQueueMonitors.entries())) {
       const remaining = counts[key] || 0;
-      if (remaining === 0) {
+      const errFlags = cachedQueueErrors[key];
+      if (errFlags) {
+        activeQueueMonitors.delete(key);
+        const durationMs = now - entry.startedAt;
+        logger.warn(`Printer "${entry.printerName}" reported hardware fault (${errFlags}) while monitoring queue.`);
+        for (const resolve of entry.resolves) resolve({ completed: false, durationMs, errorFlags: errFlags });
+      } else if (remaining === 0) {
         activeQueueMonitors.delete(key);
         const durationMs = now - entry.startedAt;
         logger.info(
@@ -366,7 +410,7 @@ async function pollSharedQueueMonitors(): Promise<void> {
 export async function waitForPhysicalPrintCompletion(
   printerName: string,
   timeoutMs = 90000,
-): Promise<{ completed: boolean; durationMs: number }> {
+): Promise<{ completed: boolean; durationMs: number; errorFlags?: string }> {
   const isWindows = process.platform === "win32" || os.platform() === "win32";
   if (!isWindows || process.env.NODE_ENV === "test") {
     return { completed: true, durationMs: 0 };
@@ -452,12 +496,8 @@ export async function loadSourceAsPdfDocument(filePath: string): Promise<PDFDocu
       width,
       height,
     });
+    // Keep converted image PDF in memory rather than mutating cached source file on disk
     sourceBuffer = Buffer.from(await imgDoc.save());
-    try {
-      fs.writeFileSync(filePath, sourceBuffer);
-    } catch {
-      // non-fatal if path is read-only
-    }
   }
   return PDFDocument.load(sourceBuffer, { ignoreEncryption: true });
 }
@@ -586,13 +626,19 @@ export async function slicePdfForConfigs(
   return { outputPdf, calculatedPages };
 }
 
-export function getPreslicedSpoolPath(jobId: string, duplexStep?: string): string {
+export function getPreslicedSpoolPath(
+  jobId: string,
+  duplexStep?: string,
+  includeSeparatorPage = false,
+  isHardwareDuplex = false,
+): string {
   const tempDir = path.join(os.tmpdir(), "printsaathi_spool");
   const stepSuffix = duplexStep && duplexStep !== "none" ? `_${duplexStep}` : "";
-  return path.join(tempDir, `presliced_${jobId}${stepSuffix}.pdf`);
+  const modeSuffix = `${isHardwareDuplex ? "_hw" : ""}${includeSeparatorPage ? "_sep" : "_nosep"}`;
+  return path.join(tempDir, `presliced_${jobId}${stepSuffix}${modeSuffix}.pdf`);
 }
 
-export function cleanSpoolDirectory(maxAgeMs = 10 * 60 * 1000): void {
+export function cleanSpoolDirectory(maxAgeMs = 75 * 60 * 1000): void {
   try {
     const tempDir = path.join(os.tmpdir(), "printsaathi_spool");
     if (!fs.existsSync(tempDir)) return;
@@ -661,7 +707,12 @@ export async function presliceJobDocument(
     if (!fs.existsSync(tempDir)) {
       fs.mkdirSync(tempDir, { recursive: true });
     }
-    const preslicedPath = getPreslicedSpoolPath(jobId, duplexStep);
+    const preslicedPath = getPreslicedSpoolPath(
+      jobId,
+      duplexStep,
+      Boolean(options?.includeSeparatorPage),
+      isHardwareDuplex,
+    );
     const bytes = await outputPdf.save();
     fs.writeFileSync(preslicedPath, bytes);
     logger.info(
@@ -820,7 +871,12 @@ export async function prepareAndPrintDocument(
       !isManualDuplexOdd &&
       !isManualDuplexEven;
 
-    preslicedCandidate = getPreslicedSpoolPath(job.id, job.duplexStep);
+    preslicedCandidate = getPreslicedSpoolPath(
+      job.id,
+      job.duplexStep,
+      shouldAddSeparatorPage,
+      isHardwareDuplex,
+    );
     preslicedValid = false;
 
     if (!pagesConfigOverride && !isSimpleFullPrint && fs.existsSync(preslicedCandidate) && fs.statSync(preslicedCandidate).size > 0) {

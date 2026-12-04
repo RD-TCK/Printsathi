@@ -1,6 +1,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -22,9 +23,55 @@ function getSharp(): any {
 import mammoth from "mammoth";
 import { getDocumentCacheDirectory } from "./config";
 import { logger } from "./logger";
-import { extractImageFromPdf, renderPdfFirstPage } from "./pdf-preview";
+import { renderPdfFirstPage } from "./pdf-preview";
+import {
+  needsUnicodePdfRenderer,
+  renderUnicodeDocxHtmlToPdf,
+  renderUnicodeTextToPdf,
+} from "./unicode-pdf-render";
 
 const execute = promisify(execFile);
+
+async function listProcessPids(imageName: string): Promise<Set<number>> {
+  if (process.platform !== "win32") return new Set();
+  try {
+    const { stdout } = await execute("tasklist", ["/NH", "/FO", "CSV", "/FI", `IMAGENAME eq ${imageName}`], {
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const pids = new Set<number>();
+    for (const line of stdout.split(/\r?\n/)) {
+      const m = line.match(/^"[^"]+","(\d+)"/);
+      if (m) pids.add(Number.parseInt(m[1], 10));
+    }
+    return pids;
+  } catch {
+    return new Set();
+  }
+}
+
+async function runOfficeComScript(
+  imageName: "WINWORD.EXE" | "POWERPNT.EXE" | "EXCEL.EXE",
+  script: string,
+): Promise<void> {
+  const beforePids = await listProcessPids(imageName);
+  try {
+    await execute("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
+      timeout: 60000,
+      windowsHide: true,
+    });
+  } catch (err) {
+    if (process.platform === "win32") {
+      const afterPids = await listProcessPids(imageName);
+      for (const pid of afterPids) {
+        if (!beforePids.has(pid)) {
+          await execute("taskkill", ["/F", "/PID", String(pid)], { timeout: 5000, windowsHide: true }).catch(() => {});
+        }
+      }
+    }
+    throw err;
+  }
+}
 
 class AsyncSemaphore {
   private active = 0;
@@ -513,10 +560,7 @@ try {
   [System.GC]::WaitForPendingFinalizers()
 }
 `;
-      await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
-        timeout: 60000,
-        windowsHide: true,
-      });
+      await runOfficeComScript("WINWORD.EXE", script);
 
       if (!fs.existsSync(output)) {
         throw new Error("Word COM conversion did not produce output PDF.");
@@ -570,10 +614,7 @@ try {
   [System.GC]::WaitForPendingFinalizers()
 }
 `;
-      await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
-        timeout: 60000,
-        windowsHide: true,
-      });
+      await runOfficeComScript("POWERPNT.EXE", script);
 
       if (!fs.existsSync(output)) {
         throw new Error("PowerPoint COM conversion did not produce output PDF.");
@@ -629,10 +670,7 @@ try {
   [System.GC]::WaitForPendingFinalizers()
 }
 `;
-      await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
-        timeout: 60000,
-        windowsHide: true,
-      });
+      await runOfficeComScript("EXCEL.EXE", script);
 
       if (!fs.existsSync(output)) {
         throw new Error("Excel COM conversion did not produce output PDF.");
@@ -685,9 +723,12 @@ async function convertWithLibreOffice(extension: string, bytes: Buffer): Promise
     try {
       const input = path.join(directory, `source${extension}`);
       fs.writeFileSync(input, bytes);
+      const profile = path.join(directory, "lo-profile");
+      fs.mkdirSync(profile, { recursive: true });
       await execute(
         executable,
         [
+          `-env:UserInstallation=${pathToFileURL(profile).href}`,
           "--headless",
           "--nologo",
           "--nodefault",
@@ -924,6 +965,10 @@ function wrapText(text: string, font: PDFFont, fontSize: number, maxWidth: numbe
  * Renders DOCX HTML content (with headings, paragraphs, lists, tables, and images) into a paginated A4 PDF.
  */
 async function renderDocxHtmlToPdf(html: string, filename: string): Promise<Buffer> {
+  if (needsUnicodePdfRenderer(html) || needsUnicodePdfRenderer(filename)) {
+    const unicodePdf = await renderUnicodeDocxHtmlToPdf(html, filename);
+    if (unicodePdf) return unicodePdf;
+  }
   const pdfDoc = await PDFDocument.create();
   const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -1128,6 +1173,10 @@ async function renderDocxHtmlToPdf(html: string, filename: string): Promise<Buff
  * Formats clean headers, page numbers, and footers.
  */
 async function renderTextToPdf(textContent: string, filename: string): Promise<Buffer> {
+  if (needsUnicodePdfRenderer(textContent) || needsUnicodePdfRenderer(filename)) {
+    const unicodePdf = await renderUnicodeTextToPdf(textContent, filename);
+    if (unicodePdf) return unicodePdf;
+  }
   const pdfDoc = await PDFDocument.create();
   const ext = path.extname(filename).toLowerCase();
   const isMono =

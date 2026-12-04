@@ -79,6 +79,19 @@ export class AgentWebServer {
       return;
     }
 
+    if (url.pathname === "/api/update/install" && req.method === "POST") {
+      const fn = (agentDaemon as unknown as { requestInstallUpdate?: () => Promise<{ ok: boolean; deferred?: boolean; reason?: string }> }).requestInstallUpdate;
+      if (typeof fn !== "function") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Updater is only active inside the installed desktop app." }));
+        return;
+      }
+      const outcome = await fn.call(agentDaemon);
+      res.writeHead(outcome.ok ? 200 : 409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(outcome));
+      return;
+    }
+
     if (url.pathname === "/api/trigger-poll" && req.method === "POST") {
       void agentDaemon.triggerPoll();
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -357,13 +370,20 @@ export class AgentWebServer {
       }
 
       try {
-        const fileBytes = fs.readFileSync(targetPath);
+        const stat = await fs.promises.stat(targetPath);
         res.writeHead(200, {
           "Content-Type": "application/pdf",
-          "Content-Length": fileBytes.length,
+          "Content-Length": stat.size,
           "Content-Disposition": `inline; filename="document_${docId}.pdf"`,
         });
-        res.end(fileBytes);
+        const stream = fs.createReadStream(targetPath);
+        stream.on("error", () => {
+          if (!res.headersSent) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+          }
+          res.end();
+        });
+        stream.pipe(res);
       } catch {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Failed to read local cached document" }));
@@ -965,6 +985,8 @@ export class AgentWebServer {
       </div>
     </header>
 
+    <div id="updateBanner" style="display:none; margin-bottom:14px;"></div>
+
     <!-- Counter Print Request Queue Card -->
     <div class="card card-hero" id="counterQueueCard">
       <div class="card-header">
@@ -1079,11 +1101,37 @@ export class AgentWebServer {
     </div>
   </div>
 
+  <!-- Cloud Server URL Switch Modal (replaces unsupported Electron window.prompt) -->
+  <div id="serverUrlModal" class="modal-backdrop" onclick="if(event && event.target === this) closeServerUrlModal();" style="display:none;">
+    <div class="modal-panel" role="dialog" aria-modal="true" style="max-width:460px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; padding:14px 20px; border-bottom:1px solid #e2e8f0; background:#f8fafc;">
+        <div style="font-size:15px; font-weight:800; color:#0f172a;">Switch Cloud Server</div>
+        <button type="button" class="btn-secondary" style="font-size:12px; padding:4px 10px;" onclick="closeServerUrlModal()">✕</button>
+      </div>
+      <div style="padding:18px 20px; display:flex; flex-direction:column; gap:12px;">
+        <label for="serverUrlInput" style="font-size:12px; font-weight:700; color:#334155;">Server URL</label>
+        <input id="serverUrlInput" type="url" placeholder="https://printiva.co.in" style="width:100%; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; box-sizing:border-box;" />
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn-secondary" style="font-size:11px; padding:4px 10px;" onclick="document.getElementById('serverUrlInput').value='https://printiva.co.in'">Production (printiva.co.in)</button>
+          <button type="button" class="btn-secondary" style="font-size:11px; padding:4px 10px;" onclick="document.getElementById('serverUrlInput').value='http://localhost:3000'">Localhost (:3000)</button>
+        </div>
+        <div id="serverUrlError" style="display:none; font-size:12px; color:#b91c1c; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:7px 10px;"></div>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+          <button type="button" class="btn-secondary" onclick="closeServerUrlModal()">Cancel</button>
+          <button type="button" class="btn-primary" onclick="submitServerUrlModal()">Save &amp; Connect</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     let activeAuthTab = 'pair';
     let lastStatusSnapshot = null;
     let selectedTokenOrderId = null;
     let activeQueueFilter = 'all';
+    let lastRenderedUpdateHtml = '';
+    let lastRenderedWhatsappBadgeKey = '';
+    let lastRenderedWhatsappBodyHtml = '';
 
     function escapeHtml(value) {
       return String(value == null ? '' : value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -1265,6 +1313,8 @@ export class AgentWebServer {
       const activeServerUrl = (rawUrl.toLowerCase().startsWith('http://') || rawUrl.toLowerCase().startsWith('https://')) ? rawUrl : 'https://printiva.co.in';
       const portalLink = document.getElementById('headerPortalLink');
       if (portalLink) portalLink.href = \`\${activeServerUrl}/shop/dashboard\`;
+
+      renderUpdateBanner(status.updateStatus);
 
       status.printers = Array.isArray(status.printers)
         ? status.printers.filter(p => !/onenote|print to pdf|xps|fax|pdfcreator|cutepdf/i.test(p.name + ' ' + (p.driverName || '')) && !/^(nul:|portprompt:|file:)$/i.test(p.portName || ''))
@@ -1499,9 +1549,93 @@ export class AgentWebServer {
       }
     }
 
+    function renderUpdateBanner(updateStatus) {
+      const banner = document.getElementById('updateBanner');
+      if (!banner) return;
+      if (!updateStatus || !['available', 'downloading', 'downloaded', 'installing'].includes(updateStatus.status)) {
+        if (lastRenderedUpdateHtml !== '') {
+          lastRenderedUpdateHtml = '';
+          banner.style.display = 'none';
+          banner.innerHTML = '';
+        }
+        return;
+      }
+      var nextHtml = '';
+      if (updateStatus.status === 'downloaded') {
+        var ver = escapeHtml(updateStatus.version || 'latest');
+        var canInstall = updateStatus.canInstallNow !== false;
+        nextHtml = '<div style="background:#ecfdf5; border:1px solid #6ee7b7; border-radius:12px; padding:12px 16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">' +
+          '<div style="font-size:13px; color:#064e3b;"><b>Update v' + ver + ' ready to install</b> — ' +
+            (canInstall ? 'Printers are idle. Restart safely to update.' : 'Waiting for active print job to finish before restarting.') +
+          '</div>' +
+          '<button type="button" class="btn-primary" style="font-size:12px; padding:7px 14px;" ' + (canInstall ? '' : 'disabled ') + 'onclick="installAgentUpdate()">' +
+            (canInstall ? 'Restart & Install v' + ver : 'Printing Active — Waiting') +
+          '</button>' +
+        '</div>';
+      } else {
+        nextHtml = '<div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:12px; padding:10px 16px; font-size:12.5px; color:#334155;">' +
+          escapeHtml(updateStatus.message || 'Downloading update...') +
+        '</div>';
+      }
+      if (lastRenderedUpdateHtml !== nextHtml) {
+        lastRenderedUpdateHtml = nextHtml;
+        banner.innerHTML = nextHtml;
+        banner.style.display = 'block';
+      }
+    }
+
+    async function installAgentUpdate() {
+      try {
+        const res = await fetch('/api/update/install', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          alert(data.reason || data.error || 'Could not install update while printers are busy.');
+        }
+      } catch {
+        alert('Failed to contact agent updater.');
+      }
+    }
+
+    function closeServerUrlModal() {
+      const modal = document.getElementById('serverUrlModal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    async function submitServerUrlModal() {
+      const input = document.getElementById('serverUrlInput');
+      const errBox = document.getElementById('serverUrlError');
+      const url = input ? String(input.value || '').trim() : '';
+      if (!url) {
+        if (errBox) {
+          errBox.innerText = 'Please enter a valid server URL.';
+          errBox.style.display = 'block';
+        }
+        return;
+      }
+      const ok = await changeServerUrl(url);
+      if (ok) {
+        closeServerUrlModal();
+      } else if (errBox) {
+        errBox.innerText = 'Failed to update server URL. Ensure it starts with http:// or https://';
+        errBox.style.display = 'block';
+      }
+    }
+
     async function changeServerUrl(targetUrl) {
-      const url = targetUrl || prompt('Enter website server address (e.g. http://localhost:3000 or https://printiva.co.in):');
-      if (!url) return;
+      if (!targetUrl) {
+        const modal = document.getElementById('serverUrlModal');
+        const input = document.getElementById('serverUrlInput');
+        const errBox = document.getElementById('serverUrlError');
+        if (modal && input) {
+          input.value = (lastStatusSnapshot && lastStatusSnapshot.serverUrl) || 'https://printiva.co.in';
+          if (errBox) errBox.style.display = 'none';
+          modal.style.display = 'flex';
+          return false;
+        }
+        return false;
+      }
+      const url = String(targetUrl).trim();
+      if (!url) return false;
       try {
         const res = await fetch('/api/set-server-url', {
           method: 'POST',
@@ -1513,11 +1647,14 @@ export class AgentWebServer {
           lastRenderedPairedState = null;
           await refreshStatus(true);
           await refreshCounterQueue();
+          return true;
         } else {
           alert('Failed to change server: ' + (data.error || 'Invalid URL'));
+          return false;
         }
       } catch (err) {
         alert('Network error updating server URL');
+        return false;
       }
     }
     async function selectDefaultPrinter(printerName) {
@@ -2512,10 +2649,16 @@ export class AgentWebServer {
         const body = document.getElementById('whatsappBody');
         if (!body || !badge) return;
 
+        var nextBadgeClass = '';
+        var nextBadgeBg = '';
+        var nextBadgeColor = '';
+        var nextBadgeHtml = '';
+        var nextBodyHtml = '';
+
         if (data.state === 'connected') {
-          badge.className = 'badge badge-online';
-          badge.innerHTML = '<span class="status-dot"></span> Active (' + escapeHtml(data.connectedPhone || 'Linked') + ')';
-          body.innerHTML = [
+          nextBadgeClass = 'badge badge-online';
+          nextBadgeHtml = '<span class="status-dot"></span> Active (' + escapeHtml(data.connectedPhone || 'Linked') + ')';
+          nextBodyHtml = [
             '<div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:10px; padding:12px; font-size:13px; color:#14532d; display:flex; justify-content:space-between; align-items:center; gap:8px; box-sizing:border-box; overflow:hidden;">',
               '<div style="flex:1 1 auto; min-width:0;">',
                 '<b>✅ WhatsApp Connected:</b> Listening for customer documents on <b>' + escapeHtml(data.connectedPhone || 'Your WhatsApp') + '</b>.<br/>',
@@ -2526,11 +2669,11 @@ export class AgentWebServer {
             renderWhatsAppEventsHtml(data.recentEvents)
           ].join('');
         } else if (data.isSavedSession || data.connectedPhone) {
-          badge.className = 'badge';
-          badge.style.background = '#fef3c7';
-          badge.style.color = '#92400e';
-          badge.innerHTML = '<span class="status-dot pulse-dot" style="background:#f59e0b;"></span> Reconnecting (' + escapeHtml(data.connectedPhone || 'Saved') + ')';
-          body.innerHTML = [
+          nextBadgeClass = 'badge';
+          nextBadgeBg = '#fef3c7';
+          nextBadgeColor = '#92400e';
+          nextBadgeHtml = '<span class="status-dot pulse-dot" style="background:#f59e0b;"></span> Reconnecting (' + escapeHtml(data.connectedPhone || 'Saved') + ')';
+          nextBodyHtml = [
             '<div style="background:#fffbeb; border:1px solid #fde68a; border-radius:10px; padding:12px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; box-sizing:border-box; overflow:hidden;">',
               '<div style="flex:1 1 200px; min-width:0;">',
                 '<div style="display:flex; align-items:center; gap:6px;">',
@@ -2548,11 +2691,11 @@ export class AgentWebServer {
             renderWhatsAppEventsHtml(data.recentEvents)
           ].join('');
         } else if (data.state === 'qr_ready' && data.qrCodeDataUrl) {
-          badge.className = 'badge';
-          badge.style.background = '#fef3c7';
-          badge.style.color = '#92400e';
-          badge.innerText = 'Scan QR to Link';
-          body.innerHTML = [
+          nextBadgeClass = 'badge';
+          nextBadgeBg = '#fef3c7';
+          nextBadgeColor = '#92400e';
+          nextBadgeHtml = 'Scan QR to Link';
+          nextBodyHtml = [
             '<div style="display:flex; flex-direction:column; align-items:center; text-align:center; padding:12px 0;">',
               '<img src="' + safeDataImageUrl(data.qrCodeDataUrl) + '" style="width:200px; height:200px; border-radius:12px; border:1px solid #cbd5e1; box-shadow:0 4px 6px -1px rgba(0,0,0,0.1); margin-bottom:12px;" alt="WhatsApp QR Code" />',
               '<p style="font-size:13px; font-weight:700; color:#0f172a; margin-bottom:4px;">Scan with your WhatsApp</p>',
@@ -2568,11 +2711,11 @@ export class AgentWebServer {
             '</div>'
           ].join('');
         } else if (data.state === 'connecting') {
-          badge.className = 'badge';
-          badge.style.background = '#e0f2fe';
-          badge.style.color = '#0369a1';
-          badge.innerText = 'Connecting...';
-          body.innerHTML = [
+          nextBadgeClass = 'badge';
+          nextBadgeBg = '#e0f2fe';
+          nextBadgeColor = '#0369a1';
+          nextBadgeHtml = 'Connecting...';
+          nextBodyHtml = [
             '<div style="text-align:center; padding:16px 0;">',
               '<p style="font-size:13px; font-weight:600; color:#0f172a;">Initializing WhatsApp connection...</p>',
               '<p style="font-size:11.5px; color:#64748b; margin-top:4px;">Preparing secure link session. A fresh QR code will appear in a moment.</p>',
@@ -2580,10 +2723,10 @@ export class AgentWebServer {
             '</div>'
           ].join('');
         } else {
-          badge.className = 'badge badge-offline';
-          badge.innerHTML = '<span class="status-dot"></span> Disconnected';
+          nextBadgeClass = 'badge badge-offline';
+          nextBadgeHtml = '<span class="status-dot"></span> Disconnected';
           var errBanner = data.lastError ? '<div style="background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:8px 12px; margin-bottom:10px; font-size:12px; color:#991b1b;">⚠️ ' + escapeHtml(data.lastError) + '</div>' : '';
-          body.innerHTML = [
+          nextBodyHtml = [
             errBanner,
             '<div style="display:flex; justify-content:space-between; align-items:center; background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px; gap:10px;">',
               '<div>',
@@ -2593,6 +2736,21 @@ export class AgentWebServer {
               '<button type="button" class="btn-primary" style="font-size:12px; white-space:nowrap;" onclick="connectWhatsApp()">🟢 Connect WhatsApp</button>',
             '</div>'
           ].join('');
+        }
+
+        var nextBadgeKey = nextBadgeClass + '|' + nextBadgeBg + '|' + nextBadgeColor + '|' + nextBadgeHtml;
+        if (lastRenderedWhatsappBadgeKey !== nextBadgeKey) {
+          lastRenderedWhatsappBadgeKey = nextBadgeKey;
+          badge.className = nextBadgeClass;
+          if (badge.style) {
+            badge.style.background = nextBadgeBg;
+            badge.style.color = nextBadgeColor;
+          }
+          badge.innerHTML = nextBadgeHtml;
+        }
+        if (lastRenderedWhatsappBodyHtml !== nextBodyHtml) {
+          lastRenderedWhatsappBodyHtml = nextBodyHtml;
+          body.innerHTML = nextBodyHtml;
         }
       } catch (e) {}
     }

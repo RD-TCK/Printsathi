@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import type { PublicShop } from "@/lib/shops/public-lookup";
 import type { CustomerDocument, Estimate } from "@/components/customer-print-flow";
+import { calculatePricing, type PricingRule } from "@/lib/pricing-engine";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 
@@ -34,6 +35,7 @@ type Props = {
   activeDocument: number;
   setActiveDocument: (index: number) => void;
   estimate: Estimate | null;
+  pricingRules?: PricingRule[];
   busy: boolean;
   onBackToConfigure: () => void;
   onProceedToPay: () => void;
@@ -66,16 +68,28 @@ function getDocIncludedPagesMap(doc: CustomerDocument) {
   return map;
 }
 
-function getOptimizedPreviewUrl(url?: string, width = 360) {
+function getOptimizedPreviewUrl(url?: string, width = 360, page = 1) {
   if (!url) return "";
   if (url.startsWith("/api/customer/document-preview") || url.includes("/document-preview?")) {
     const sep = url.includes("?") ? "&" : "?";
-    return `${url}${sep}w=${width}`;
+    const pagePart = page > 1 ? `&page=${Math.floor(page)}` : "";
+    return `${url}${sep}w=${width}${pagePart}`;
   }
   return url;
 }
 
-function LazyPreviewImage({
+function LazyPreviewImage(props: {
+  src?: string;
+  alt: string;
+  className?: string;
+  style?: React.CSSProperties;
+  fallback?: React.ReactNode;
+  isImage?: boolean;
+}) {
+  return <LazyPreviewImageInner key={props.src || "empty"} {...props} />;
+}
+
+function LazyPreviewImageInner({
   src,
   alt,
   className,
@@ -273,11 +287,13 @@ function SingleDocPreviewSection({
   const isMultiPage = totalPagesInDoc > 1;
   const fileMeta = useMemo(() => getFileTypeMeta(doc.filename), [doc.filename]);
 
-  const [isPagesExpanded, setIsPagesExpanded] = useState<boolean>(false);
-
-  useEffect(() => {
-    setIsPagesExpanded(false);
-  }, [doc.id, doc.filename]);
+  const docIdentity = `${doc.id}:${doc.filename}`;
+  const [expandedDocIdentity, setExpandedDocIdentity] = useState<string | null>(null);
+  const isPagesExpanded = expandedDocIdentity === docIdentity;
+  const setIsPagesExpanded = useCallback(
+    (expanded: boolean) => setExpandedDocIdentity(expanded ? docIdentity : null),
+    [docIdentity],
+  );
 
   const pagesList = useMemo(() => Array.from({ length: totalPagesInDoc }, (_, i) => i + 1), [totalPagesInDoc]);
 
@@ -572,9 +588,9 @@ function SingleDocPreviewSection({
                       isIncluded && !isColor ? "border-slate-300 bg-slate-50" : "border-slate-200/90",
                     )}
                   >
-                    {doc?.previewUrl && (pageNum === 1 || totalPagesInDoc === 1 || doc.isImage) ? (
+                    {doc?.previewUrl ? (
                       <LazyPreviewImage
-                        src={getOptimizedPreviewUrl(doc.previewUrl, 380)}
+                        src={getOptimizedPreviewUrl(doc.previewUrl, 380, pageNum)}
                         alt={`Preview for ${doc.filename} page ${pageNum}`}
                         isImage={doc.isImage}
                         className={cn(
@@ -847,6 +863,7 @@ export function PrintPreviewStep({
   documents,
   setActiveDocument,
   estimate,
+  pricingRules = [],
   busy,
   onBackToConfigure,
   onProceedToPay,
@@ -879,7 +896,14 @@ export function PrintPreviewStep({
     }, 0);
   }, [documents]);
 
-  const fallbackPrice = fallbackTotalPages * 5;
+  const fallbackPrice = useMemo(() => {
+    if (pricingRules && pricingRules.length > 0 && documents.length > 0) {
+      try {
+        return calculatePricing(documents.flatMap((d) => d.ranges), pricingRules, "customer_fee").total;
+      } catch {}
+    }
+    return fallbackTotalPages * 5;
+  }, [pricingRules, documents, fallbackTotalPages]);
 
   const closeFullscreenPreview = useCallback(() => {
     setFullscreenTarget(null);
@@ -1297,10 +1321,10 @@ export function PrintPreviewStep({
                       isIncluded ? "border-emerald-500 ring-2 ring-emerald-500/20" : "border-slate-300 opacity-60",
                     )}
                   >
-                    {targetDoc?.previewUrl && (targetTotalPages === 1 || targetDoc.isImage) ? (
+                    {targetDoc?.previewUrl ? (
                       <LazyPreviewImage
-                        src={getOptimizedPreviewUrl(targetDoc.previewUrl, 1400)}
-                        alt="Enlarged document preview"
+                        src={getOptimizedPreviewUrl(targetDoc.previewUrl, 1400, fullscreenTarget.pageNum)}
+                        alt={`Enlarged document preview page ${fullscreenTarget.pageNum}`}
                         isImage={targetDoc?.isImage}
                         className={cn(
                           "max-h-full max-w-full object-contain rounded-md shadow-sm transition-all",

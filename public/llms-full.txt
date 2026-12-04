@@ -1,6 +1,6 @@
 # Printiva — Platform Documentation, Architecture & FAQ Reference
 
-> Printiva (`https://printiva.co.in`) is print automation and photocopy shop management software built in India for xerox shops, cyber cafes, university print counters, and commercial printing hubs.
+> Printiva (`https://printiva.co.in`, formerly Printsathi / PrintSaathi) is print automation and photocopy shop management software built in India for xerox shops, cyber cafes, university print counters, and commercial printing hubs.
 
 ## 1. Problems Solved at Traditional Print Counters
 Manual counter workflows relying on WhatsApp Web, email, or USB pen drives create five daily bottlenecks:

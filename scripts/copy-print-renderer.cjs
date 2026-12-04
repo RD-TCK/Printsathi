@@ -1,10 +1,16 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const source = path.join(path.dirname(require.resolve("pdf-to-printer")), "SumatraPDF-3.4.6-32.exe");
-const destinationJson = path.join(__dirname, "../dist/agent/renderer-data.json");
+const legacyJson = path.join(__dirname, "../dist/agent/renderer-data.json");
 const destinationExe = path.join(__dirname, "../dist/agent/SumatraPDF.exe");
-fs.mkdirSync(path.dirname(destinationJson), { recursive: true });
-fs.writeFileSync(destinationJson, JSON.stringify({ base64: fs.readFileSync(source).toString("base64") }));
+fs.mkdirSync(path.dirname(destinationExe), { recursive: true });
+if (fs.existsSync(legacyJson)) {
+  try {
+    fs.unlinkSync(legacyJson);
+  } catch {
+    // ignore cleanup
+  }
+}
 if (fs.existsSync(source)) {
   try {
     fs.copyFileSync(source, destinationExe);
