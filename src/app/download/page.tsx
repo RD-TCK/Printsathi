@@ -39,7 +39,7 @@ export default function DownloadPage() {
         <section className="border-b border-line bg-gradient-to-b from-emerald-50/50 via-white to-sky-50/30 dark:border-white/[0.08] dark:from-[#0e151a] dark:via-[#0d1016] dark:to-[#0c1218] py-16 lg:py-20">
           <div className="mx-auto max-w-4xl px-6 text-center lg:px-8">
             <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mb-3">
-              Release v1.8.40 for Windows
+              Release v1.8.41 for Windows
             </p>
             <h1 className="text-3xl font-bold tracking-tight text-brand-950 dark:text-white sm:text-5xl">
               Printiva Desktop Agent for Windows
@@ -52,7 +52,7 @@ export default function DownloadPage() {
               <Button asChild size="lg" variant="primary">
                 <a href="/api/agent/download" className="gap-2.5">
                   <Download className="size-5" />
-                  Download Windows Agent (v1.8.40 .exe)
+                  Download Windows Agent (v1.8.41 .exe)
                 </a>
               </Button>
               <Button asChild size="lg" variant="secondary">
@@ -65,6 +65,39 @@ export default function DownloadPage() {
             <p className="mt-4 text-xs font-mono text-slate-500">
               Windows 10 &amp; 11 (64-bit) | &lt; 48 MB RAM | Standalone executable
             </p>
+
+            {/* Previous Versions / Old Agent Rollback */}
+            <div
+              id="previous-versions"
+              className="mt-8 mx-auto max-w-2xl rounded-2xl border border-line/80 bg-white/80 dark:border-white/[0.1] dark:bg-white/[0.04] px-5 py-4 text-left shadow-2xs"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Previous Versions (Legacy Rollback)
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted">
+                    Need an older build for compatibility or rollback? Download an earlier installer below.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <a
+                    href="/api/agent/download?version=v1.8.40"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-800 dark:border-white/[0.14] dark:bg-[#1a2232] dark:text-slate-200 dark:hover:border-emerald-400 transition"
+                  >
+                    <Download className="size-3.5" />
+                    v1.8.40 (.exe)
+                  </a>
+                  <a
+                    href="/api/agent/download?version=v1.8.39"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-800 dark:border-white/[0.14] dark:bg-[#1a2232] dark:text-slate-200 dark:hover:border-emerald-400 transition"
+                  >
+                    <Download className="size-3.5" />
+                    v1.8.39 Old Agent (.exe)
+                  </a>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 

@@ -52,6 +52,8 @@ export class AgentDaemon {
 
   // Multi-printer tracking, load-balancing, and duplex reservation maps
   private activePrintingPrinters: Set<string> = new Set();
+  private activePrinterRefCounts: Map<string, number> = new Map();
+  private printerReleaseWaiters: Array<() => void> = [];
   private activeDispatches: Map<
     string,
     {
@@ -300,6 +302,9 @@ export class AgentDaemon {
   stop(): void {
     this.isRunning = false;
     this.forcedOrderIds.clear();
+    this.activePrinterRefCounts.clear();
+    this.activePrintingPrinters.clear();
+    this.wakePrinterReleaseWaiters();
     this.instanceLock?.close();
     this.instanceLock = null;
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
@@ -421,6 +426,8 @@ export class AgentDaemon {
     this.isConnected = false;
     this.currentJob = null;
     this.activePrintingPrinters.clear();
+    this.activePrinterRefCounts.clear();
+    this.wakePrinterReleaseWaiters();
     this.reservedDuplexPrinters.clear();
     this.orderToReservedPrinter.clear();
 
@@ -874,6 +881,48 @@ export class AgentDaemon {
     );
   }
 
+  private acquireActivePrinter(printerName: string): void {
+    const key = printerName.trim().toLowerCase();
+    const next = (this.activePrinterRefCounts.get(key) || 0) + 1;
+    this.activePrinterRefCounts.set(key, next);
+    this.activePrintingPrinters.add(key);
+  }
+
+  private releaseActivePrinter(printerName: string): void {
+    const key = printerName.trim().toLowerCase();
+    const prev = this.activePrinterRefCounts.get(key) || 0;
+    if (prev <= 1) {
+      this.activePrinterRefCounts.delete(key);
+      this.activePrintingPrinters.delete(key);
+      this.wakePrinterReleaseWaiters();
+    } else {
+      this.activePrinterRefCounts.set(key, prev - 1);
+    }
+  }
+
+  private wakePrinterReleaseWaiters(): void {
+    const waiters = this.printerReleaseWaiters.splice(0);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  private waitForPrinterRelease(timeoutMs = 5000): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = this.printerReleaseWaiters.indexOf(done);
+        if (idx !== -1) this.printerReleaseWaiters.splice(idx, 1);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      this.printerReleaseWaiters.push(done);
+    });
+  }
+
   private hasIdlePhysicalPrinter(): boolean {
     const busy = new Set([...this.activePrintingPrinters, ...this.reservedDuplexPrinters.keys()]);
     return this.getOnlinePhysicalPrinters().some((p) => !busy.has(p.name.toLowerCase()));
@@ -1261,69 +1310,462 @@ export class AgentDaemon {
       //    Keep B&W docs in the same order together on the same chosen B&W printer (and Color docs on the same Color printer)
       //    while load-balancing DIFFERENT orders across all connected B&W and Color printers.
       if (batchJobs.length > 1) {
-        const routedJobs: Array<{
+        let routedJobs: Array<{
           job: ClaimedJob;
           printer: DiscoveredPrinter | null;
           requiresColor: boolean;
         }> = [];
-        const assignedPrinterKeys = new Set<string>();
+        const acquiredBatchPrinters = new Set<string>();
+        const waitDeadline = Date.now() + 120_000;
 
-        await this.withRoutingLock(async () => {
-          const queueCounts = await this.getEffectivePrinterQueueCounts();
-          const lockBusy = new Set([...this.activePrintingPrinters, ...this.reservedDuplexPrinters.keys()]);
-          if (isDuplexEvenStep && reservedPrinterForJob) {
-            lockBusy.delete(reservedPrinterForJob.toLowerCase());
+        try {
+          do {
+            let needsWaitForBusyPrinter = false;
+
+            const attemptResult = await this.withRoutingLock(async () => {
+              const queueCounts = await this.getEffectivePrinterQueueCounts();
+              const reservedBusy = new Set(this.reservedDuplexPrinters.keys());
+              if (isDuplexEvenStep && reservedPrinterForJob) {
+                reservedBusy.delete(reservedPrinterForJob.toLowerCase());
+              }
+              const lockBusy = new Set([...this.activePrintingPrinters, ...reservedBusy]);
+              const poolSticky: { mono: DiscoveredPrinter | null; color: DiscoveredPrinter | null } = {
+                mono: null,
+                color: null,
+              };
+              const candidateRouted: Array<{
+                job: ClaimedJob;
+                printer: DiscoveredPrinter | null;
+                requiresColor: boolean;
+              }> = [];
+              const assignedPrinterKeys = new Set<string>();
+
+              for (const bJob of batchJobs) {
+                const bJobConfigs = bJob.pagesConfig?.length
+                  ? bJob.pagesConfig
+                  : [
+                      {
+                        startPage: 1,
+                        endPage: bJob.document.pageCount || 1,
+                        colorMode: "black_and_white" as const,
+                        paperSize: "a4" as const,
+                      },
+                    ];
+
+                const isColor = bJobConfigs.some((c) => c.colorMode === "color");
+                const bJobDoubleSided = bJobConfigs.some((c) => c.sideMode === "double_sided");
+                const reqPaper = bJobConfigs[0]?.paperSize || "a4";
+                const reqDuplex = bJobDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep;
+
+                // Reuse this order's already-selected pool printer so multi-file customer batches stay together cleanly,
+                // as long as that printer supports color, paper size & duplex requirements.
+                const stickyCandidate = isColor ? poolSticky.color : poolSticky.mono;
+                const stickySupportsPaper =
+                  !stickyCandidate ||
+                  !reqPaper ||
+                  Boolean(
+                    stickyCandidate.capabilities?.paperSizes?.some((s: string) =>
+                      s.toLowerCase().includes(reqPaper.toLowerCase()),
+                    ),
+                  );
+                const stickySupportsDuplex = !reqDuplex || Boolean(stickyCandidate?.capabilities?.duplexSupport);
+
+                let printer: DiscoveredPrinter | null =
+                  stickyCandidate && stickySupportsPaper && stickySupportsDuplex && !isDuplexEvenStep
+                    ? stickyCandidate
+                    : null;
+
+                const preferredName = this.getMatchingPreferredPrinter(isColor, bJob.defaultPrinter);
+                if (!printer) {
+                  printer = findBestPrinterForJob(this.discoveredPrinters, {
+                    colorMode: isColor ? "color" : "black_and_white",
+                    paperSize: reqPaper,
+                    preferredName,
+                    requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
+                    requiresDuplex: reqDuplex,
+                    busyPrinters: lockBusy,
+                    allowColorFallbackForMono: false,
+                    allowMonoFallbackForColor,
+                    allowOffline: false,
+                    queueCounts,
+                    lastUsedOrder: this.printerLastUsedOrder,
+                    loadBalancePools: true,
+                  });
+                }
+
+                // If no idle printer matched, check if a compatible online printer exists that is merely busy printing another order.
+                if (!printer) {
+                  const busyCompatible = findBestPrinterForJob(this.discoveredPrinters, {
+                    colorMode: isColor ? "color" : "black_and_white",
+                    paperSize: reqPaper,
+                    preferredName,
+                    requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
+                    requiresDuplex: reqDuplex,
+                    busyPrinters: reservedBusy,
+                    allowColorFallbackForMono: false,
+                    allowMonoFallbackForColor,
+                    allowOffline: false,
+                    queueCounts,
+                    lastUsedOrder: this.printerLastUsedOrder,
+                    loadBalancePools: true,
+                  });
+                  if (busyCompatible) {
+                    needsWaitForBusyPrinter = true;
+                  }
+                }
+
+                if (printer) {
+                  assignedPrinterKeys.add(printer.name);
+                  if (printer.capabilities?.colorSupport && !poolSticky.color) poolSticky.color = printer;
+                  if (!printer.capabilities?.colorSupport && !poolSticky.mono) poolSticky.mono = printer;
+                }
+
+                candidateRouted.push({
+                  job: bJob,
+                  printer: printer || null,
+                  requiresColor: isColor,
+                });
+              }
+
+              if (needsWaitForBusyPrinter && this.isRunning && Date.now() < waitDeadline) {
+                return null;
+              }
+
+              for (const pName of assignedPrinterKeys) {
+                const pKey = pName.toLowerCase();
+                this.acquireActivePrinter(pName);
+                acquiredBatchPrinters.add(pKey);
+                this.recordPrinterDispatched(pName);
+              }
+
+              return candidateRouted;
+            });
+
+            if (attemptResult !== null) {
+              routedJobs = attemptResult;
+              break;
+            }
+
+            signalRouted();
+            await this.waitForPrinterRelease(5000);
+          } while (this.isRunning);
+
+          if (allowMonoFallbackForColor) {
+            for (const item of routedJobs) {
+              item.job.allowMonoFallback = true;
+            }
           }
-          const poolSticky: { mono: DiscoveredPrinter | null; color: DiscoveredPrinter | null } = {
-            mono: null,
-            color: null,
-          };
 
-          for (const bJob of batchJobs) {
-            const bJobConfigs = bJob.pagesConfig?.length
-              ? bJob.pagesConfig
-              : [
-                  {
-                    startPage: 1,
-                    endPage: bJob.document.pageCount || 1,
-                    colorMode: "black_and_white" as const,
-                    paperSize: "a4" as const,
-                  },
-                ];
+          signalRouted();
 
-            const isColor = bJobConfigs.some((c) => c.colorMode === "color");
-            const bJobDoubleSided = bJobConfigs.some((c) => c.sideMode === "double_sided");
-            const reqColor = isColor && !allowMonoFallbackForColor;
-            const reqPaper = bJobConfigs[0]?.paperSize || "a4";
-            const reqDuplex = bJobDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep;
+          const readyJobs = routedJobs.filter((r) => r.printer !== null);
+          const heldJobs = routedJobs.filter((r) => r.printer === null);
 
-            // Reuse this order's already-selected pool printer so multi-file customer batches stay together cleanly,
-            // as long as that printer supports the paper size & duplex requirement.
-            const stickyCandidate = reqColor ? poolSticky.color : poolSticky.mono;
-            const stickySupportsPaper =
-              !stickyCandidate ||
-              !reqPaper ||
-              Boolean(
-                stickyCandidate.capabilities?.paperSizes?.some((s: string) =>
-                  s.toLowerCase().includes(reqPaper.toLowerCase()),
-                ),
-              );
-            const stickySupportsDuplex = !reqDuplex || Boolean(stickyCandidate?.capabilities?.duplexSupport);
+          // Report held status for any jobs that lack compatible hardware (e.g. Color page with no Color printer)
+          for (const held of heldJobs) {
+            const hJob = held.job;
+            this.processedJobIds.delete(`${hJob.id}:${hJob.duplexStep || "standard"}`);
+            const reason = held.requiresColor
+              ? "No free compatible Color printer is available. Connect a Color printer or click Force Print to print in Black & White."
+              : "No free physical Black & White printer is available. Request stays on hold.";
+            logger.warn(`Job #${hJob.id.slice(0, 8)} held: ${reason}`);
+            await this.client.reportFailure(hJob.id, reason, true);
+            this.stats.jobsFailed += 1;
+          }
 
-            let printer: DiscoveredPrinter | null =
-              stickyCandidate && stickySupportsPaper && stickySupportsDuplex && !isDuplexEvenStep
-                ? stickyCandidate
-                : null;
+          if (readyJobs.length === 0) {
+            return false;
+          }
+
+          // Group ready jobs by assigned printer and dispatch across B&W & Color printers concurrently
+          const printerGroups = new Map<string, Array<{ job: ClaimedJob; printer: DiscoveredPrinter }>>();
+          for (const item of readyJobs) {
+            const pName = item.printer!.name;
+            const list = printerGroups.get(pName) || [];
+            list.push({ job: item.job, printer: item.printer! });
+            printerGroups.set(pName, list);
+          }
+
+          const groupResults = await Promise.all(
+            Array.from(printerGroups.entries()).map(async ([targetPrinterName, items]) => {
+              const targetPrinter = items[0].printer;
+              const printerJobs = items.map((i) => i.job);
+              const pKey = targetPrinterName.toLowerCase();
+              let releasedGroupPrinter = false;
+
+              if (!acquiredBatchPrinters.has(pKey)) {
+                this.acquireActivePrinter(targetPrinterName);
+                acquiredBatchPrinters.add(pKey);
+              }
+              const resolvedItems: Array<{ sourcePath: string; job: ClaimedJob; isLocalCacheHit: boolean }> = [];
+              let batchSubmissionStarted = false;
+
+              for (const pJob of printerJobs) {
+                const isColorP = Boolean(targetPrinter.capabilities?.colorSupport);
+                this.recordJobPrinterAssignment({
+                  jobId: pJob.id,
+                  orderId: pJob.orderId,
+                  documentId: pJob.documentId,
+                  printerName: targetPrinterName,
+                  isColorPrinter: isColorP,
+                  status: "printing",
+                });
+                this.activeDispatches.set(pJob.id, {
+                  orderId: pJob.orderId,
+                  jobId: pJob.id,
+                  filename: pJob.document?.originalFilename || "Document",
+                  printerName: targetPrinterName,
+                  totalPages: pJob.totalPages || pJob.document?.pageCount || 1,
+                  isColorPrinter: isColorP,
+                });
+              }
+
+              try {
+                // Bound parallel document downloads to 2 concurrent streams so uncached multi-file batches finish quickly without saturating i3 RAM/network
+                const maxDlConcurrency = Math.min(2, printerJobs.length);
+                const resolvedSlots: Array<{ sourcePath: string; job: ClaimedJob; isLocalCacheHit: boolean }> = new Array(
+                  printerJobs.length,
+                );
+                let nextDlIdx = 0;
+                await Promise.all(
+                  Array.from({ length: maxDlConcurrency }, async () => {
+                    while (nextDlIdx < printerJobs.length) {
+                      const idx = nextDlIdx++;
+                      const pJob = printerJobs[idx];
+                      const resolved = await this.resolveJobDocumentPath(pJob);
+                      resolvedSlots[idx] = {
+                        sourcePath: resolved.filePath,
+                        job: pJob,
+                        isLocalCacheHit: resolved.isLocalCacheHit,
+                      };
+                    }
+                  }),
+                );
+                resolvedItems.push(...resolvedSlots);
+
+                // Resolve manual duplex state BEFORE reportSubmit & reserve printer so crash recovery & step-2 match cleanly
+                for (const rItem of resolvedItems) {
+                  const rDoubleSided = (rItem.job.pagesConfig || []).some((c) => c.sideMode === "double_sided");
+                  if (
+                    rDoubleSided &&
+                    targetPrinter.capabilities?.duplexSupport !== true &&
+                    (!rItem.job.duplexStep || rItem.job.duplexStep === "none")
+                  ) {
+                    rItem.job.duplexStep = "odd";
+                    this.reservedDuplexPrinters.set(pKey, {
+                      orderId: rItem.job.orderId,
+                      jobId: rItem.job.id,
+                      printerName: targetPrinterName,
+                      reservedAt: Date.now(),
+                    });
+                    this.orderToReservedPrinter.set(rItem.job.orderId, pKey);
+                    this.orderToReservedPrinter.set(rItem.job.id, pKey);
+                  }
+                }
+
+                await Promise.all(
+                  printerJobs.map((pJob) => {
+                    return this.client.reportSubmit(pJob.id, targetPrinterName, pJob.duplexStep);
+                  }),
+                );
+
+                batchSubmissionStarted = true;
+                const shouldIncludeSeparator = this.config.enableSeparatorPage !== false;
+                const needsManualDuplexIndividually = printerJobs.some(
+                  (pJob) =>
+                    pJob.duplexStep === "even" ||
+                    pJob.duplexStep === "odd" ||
+                    ((pJob.pagesConfig || []).some((c) => c.sideMode === "double_sided") &&
+                      targetPrinter.capabilities?.duplexSupport !== true),
+                );
+
+                let batchPagesSubmitted = 0;
+                if (needsManualDuplexIndividually) {
+                  for (let idx = 0; idx < resolvedItems.length; idx++) {
+                    const rItem = resolvedItems[idx];
+                    const singleRes = await prepareAndPrintDocument(rItem.sourcePath, rItem.job, targetPrinterName, undefined, {
+                      includeSeparatorPage: shouldIncludeSeparator && idx === resolvedItems.length - 1,
+                      discoveredPrinter: targetPrinter,
+                    });
+                    if (!singleRes.success) {
+                      throw new Error(singleRes.errorMessage || "Print submission failed.");
+                    }
+                    if (rItem.job.duplexStep === "even") {
+                      this.reservedDuplexPrinters.delete(pKey);
+                      this.orderToReservedPrinter.delete(rItem.job.orderId);
+                      this.orderToReservedPrinter.delete(rItem.job.id);
+                    }
+                    batchPagesSubmitted += singleRes.pagesSubmitted;
+                  }
+                } else {
+                  // Partition printer batch by (paperSize, sideMode) so mixed A4/A3 or 1-sided/2-sided jobs never share incompatible settings
+                  const subBatches: Array<{ key: string; items: typeof resolvedItems }> = [];
+                  for (const rItem of resolvedItems) {
+                    const firstCfg = rItem.job.pagesConfig?.[0];
+                    const paperKey = (firstCfg?.paperSize || "a4").toLowerCase();
+                    const hasDuplexCfg = (rItem.job.pagesConfig || []).some((c) => c.sideMode === "double_sided");
+                    const subKey = `${paperKey}::${hasDuplexCfg ? "duplex" : "simplex"}`;
+                    const lastSub = subBatches[subBatches.length - 1];
+                    if (lastSub && lastSub.key === subKey) {
+                      lastSub.items.push(rItem);
+                    } else {
+                      subBatches.push({ key: subKey, items: [rItem] });
+                    }
+                  }
+
+                  // Cap each chunk to 15 documents so massive multi-photo orders never exhaust V8 RAM on 4GB i3 PCs
+                  const MAX_DOCS_PER_BATCH_CHUNK = 15;
+                  for (let sIdx = 0; sIdx < subBatches.length; sIdx++) {
+                    const subItems = subBatches[sIdx].items;
+                    const isFinalSubBatch = sIdx === subBatches.length - 1;
+                    for (let chunkStart = 0; chunkStart < subItems.length; chunkStart += MAX_DOCS_PER_BATCH_CHUNK) {
+                      const chunk = subItems.slice(chunkStart, chunkStart + MAX_DOCS_PER_BATCH_CHUNK);
+                      const isFinalChunk = isFinalSubBatch && chunkStart + MAX_DOCS_PER_BATCH_CHUNK >= subItems.length;
+                      const batchResult = await prepareAndPrintBatch(
+                        chunk.map((item) => ({ sourcePath: item.sourcePath, job: item.job })),
+                        targetPrinterName,
+                        {
+                          includeSeparatorPage: shouldIncludeSeparator && isFinalChunk,
+                          discoveredPrinter: targetPrinter,
+                        },
+                      );
+
+                      if (!batchResult.success) {
+                        throw new Error(batchResult.errorMessage || "Print submission failed.");
+                      }
+                      batchPagesSubmitted += batchResult.pagesSubmitted;
+                    }
+                  }
+                }
+
+                if (process.platform === "win32" || os.platform() === "win32") {
+                  logger.info(
+                    `Continuous print (${printerJobs.length} docs) spooled to "${targetPrinterName}". Waiting for spooler acceptance...`,
+                  );
+                  const spoolWait = await waitForPhysicalPrintCompletion(targetPrinterName, 25000).catch(() => ({
+                    completed: false,
+                    durationMs: 0,
+                  }));
+                  if ("errorFlags" in spoolWait && spoolWait.errorFlags) {
+                    throw new Error(`Printer "${targetPrinterName}" reported hardware error: ${spoolWait.errorFlags}`);
+                  }
+                }
+
+                for (const pJob of printerJobs) {
+                  if (pJob.duplexStep === "odd") continue;
+                  try {
+                    await this.client.reportComplete(pJob.id);
+                    this.pendingCompletionJobIds.delete(pJob.id);
+                    this.savePendingCompletionsToDisk();
+                    this.updateJobPrinterStatus(pJob.id, "completed");
+                    logger.info(`Job #${pJob.id.slice(0, 8)} reported as physically COMPLETED to server.`);
+                  } catch (compErr) {
+                    this.pendingCompletionJobIds.add(pJob.id);
+                    this.savePendingCompletionsToDisk();
+                    this.updateJobPrinterStatus(pJob.id, "completed");
+                    logger.warn(`Could not report job #${pJob.id.slice(0, 8)} completed (queued for auto-retry):`, {
+                      error: compErr instanceof Error ? compErr.message : String(compErr),
+                    });
+                  }
+                }
+
+                this.stats.jobsSubmitted += printerJobs.length;
+                this.stats.totalPagesSubmitted += batchPagesSubmitted;
+                if (heldJobs.length === 0) {
+                  this.forcedOrderIds.delete(job.orderId);
+                }
+                logger.info(
+                  `✅ Order #${job.orderId.slice(0, 8)}: ${printerJobs.length} document(s) (${batchPagesSubmitted} pages) physically spooled to "${targetPrinterName}".`,
+                );
+                return true;
+              } catch (batchErr) {
+                const errorMsg = batchErr instanceof Error ? batchErr.message : "Print execution error";
+                logger.error(`Print failed for Order #${job.orderId.slice(0, 8)} on "${targetPrinterName}": ${errorMsg}`);
+                for (const pJob of printerJobs) {
+                  if (!batchSubmissionStarted) {
+                    this.processedJobIds.delete(`${pJob.id}:${pJob.duplexStep || "standard"}`);
+                  }
+                  this.updateJobPrinterStatus(pJob.id, "failed");
+                  await this.client.reportFailure(pJob.id, errorMsg.slice(0, 500), !batchSubmissionStarted);
+                }
+                this.stats.jobsFailed += printerJobs.length;
+                return false;
+              } finally {
+                if (!releasedGroupPrinter) {
+                  releasedGroupPrinter = true;
+                  acquiredBatchPrinters.delete(pKey);
+                  this.releaseActivePrinter(targetPrinterName);
+                }
+                for (const pJob of printerJobs) {
+                  this.activeDispatches.delete(pJob.id);
+                }
+                for (const item of resolvedItems) {
+                  if (!item.isLocalCacheHit && fs.existsSync(item.sourcePath)) {
+                    const toClean = item.sourcePath;
+                    setTimeout(() => {
+                      try {
+                        if (fs.existsSync(toClean)) fs.unlinkSync(toClean);
+                      } catch {}
+                    }, 60000);
+                  }
+                }
+              }
+            }),
+          );
+
+          return groupResults.some(Boolean);
+        } finally {
+          for (const leftoverKey of Array.from(acquiredBatchPrinters)) {
+            acquiredBatchPrinters.delete(leftoverKey);
+            this.releaseActivePrinter(leftoverKey);
+          }
+        }
+      }
+
+      // Single-document / single-job execution: Plan page-ranges under routing lock
+      let plan: Array<{ ranges: ClaimedJob["pagesConfig"]; printer: DiscoveredPrinter | null }> = [];
+      const acquiredSinglePrinters = new Set<string>();
+      const singleWaitDeadline = Date.now() + 120_000;
+
+      do {
+        let needsWaitForBusyPrinter = false;
+
+        const attemptPlan = await this.withRoutingLock(async () => {
+          const queueCounts = await this.getEffectivePrinterQueueCounts();
+          const reservedBusy = new Set(this.reservedDuplexPrinters.keys());
+          if (isDuplexEvenStep && reservedPrinterForJob) {
+            reservedBusy.delete(reservedPrinterForJob.toLowerCase());
+          }
+          const lockBusy = new Set([...this.activePrintingPrinters, ...reservedBusy]);
+          const assignedInJob = new Set<string>();
+
+          const mapped = groups.map((ranges) => {
+            const thisRangeRequiresColor = ranges[0].colorMode === "color";
+            const preferredName = this.getMatchingPreferredPrinter(thisRangeRequiresColor, job.defaultPrinter);
+
+            let printer = findBestPrinterForJob(this.discoveredPrinters, {
+              colorMode: thisRangeRequiresColor ? "color" : "black_and_white",
+              paperSize: ranges[0].paperSize,
+              preferredName,
+              requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
+              requiresDuplex: isDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep,
+              busyPrinters: lockBusy,
+              allowColorFallbackForMono: false,
+              allowMonoFallbackForColor,
+              allowOffline: false,
+              queueCounts,
+              lastUsedOrder: this.printerLastUsedOrder,
+              loadBalancePools: true,
+            });
 
             if (!printer) {
-              const preferredName = this.getMatchingPreferredPrinter(reqColor, bJob.defaultPrinter);
-              printer = findBestPrinterForJob(this.discoveredPrinters, {
-                colorMode: reqColor ? "color" : "black_and_white",
-                paperSize: reqPaper,
+              const busyCompatible = findBestPrinterForJob(this.discoveredPrinters, {
+                colorMode: thisRangeRequiresColor ? "color" : "black_and_white",
+                paperSize: ranges[0].paperSize,
                 preferredName,
                 requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
-                requiresDuplex: reqDuplex,
-                busyPrinters: lockBusy,
+                requiresDuplex: isDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep,
+                busyPrinters: reservedBusy,
                 allowColorFallbackForMono: false,
                 allowMonoFallbackForColor,
                 allowOffline: false,
@@ -1331,397 +1773,117 @@ export class AgentDaemon {
                 lastUsedOrder: this.printerLastUsedOrder,
                 loadBalancePools: true,
               });
+              if (busyCompatible) {
+                needsWaitForBusyPrinter = true;
+              } else {
+                printer = null;
+              }
             }
 
             if (printer) {
-              const pKey = printer.name.toLowerCase();
-              this.activePrintingPrinters.add(pKey);
-              lockBusy.add(pKey);
-              if (!assignedPrinterKeys.has(pKey)) {
-                assignedPrinterKeys.add(pKey);
-                this.recordPrinterDispatched(printer.name);
-              }
-              if (reqColor && !poolSticky.color) poolSticky.color = printer;
-              if (!reqColor && !printer.capabilities?.colorSupport && !poolSticky.mono) poolSticky.mono = printer;
+              assignedInJob.add(printer.name);
             }
 
-            if (allowMonoFallbackForColor) {
-              bJob.allowMonoFallback = true;
-            }
-
-            routedJobs.push({
-              job: bJob,
-              printer: printer || null,
-              requiresColor: isColor,
-            });
-          }
-        });
-
-        signalRouted();
-
-        const readyJobs = routedJobs.filter((r) => r.printer !== null);
-        const heldJobs = routedJobs.filter((r) => r.printer === null);
-
-        // Report held status for any jobs that lack compatible hardware (e.g. Color page with no Color printer)
-        for (const held of heldJobs) {
-          const hJob = held.job;
-          this.processedJobIds.delete(`${hJob.id}:${hJob.duplexStep || "standard"}`);
-          const reason = held.requiresColor
-            ? "No free compatible Color printer is available. Connect a Color printer or click Force Print to print in Black & White."
-            : "No free physical Black & White printer is available. Request stays on hold.";
-          logger.warn(`Job #${hJob.id.slice(0, 8)} held: ${reason}`);
-          await this.client.reportFailure(hJob.id, reason, true);
-          this.stats.jobsFailed += 1;
-        }
-
-        if (readyJobs.length === 0) {
-          return false;
-        }
-
-        // Group ready jobs by assigned printer and dispatch across B&W & Color printers concurrently
-        const printerGroups = new Map<string, Array<{ job: ClaimedJob; printer: DiscoveredPrinter }>>();
-        for (const item of readyJobs) {
-          const pName = item.printer!.name;
-          const list = printerGroups.get(pName) || [];
-          list.push({ job: item.job, printer: item.printer! });
-          printerGroups.set(pName, list);
-        }
-
-        const groupResults = await Promise.all(
-          Array.from(printerGroups.entries()).map(async ([targetPrinterName, items]) => {
-            const targetPrinter = items[0].printer;
-            const printerJobs = items.map((i) => i.job);
-
-            this.activePrintingPrinters.add(targetPrinterName.toLowerCase());
-            const resolvedItems: Array<{ sourcePath: string; job: ClaimedJob; isLocalCacheHit: boolean }> = [];
-            let batchSubmissionStarted = false;
-
-            for (const pJob of printerJobs) {
-              const isColorP = Boolean(targetPrinter.capabilities?.colorSupport);
-              this.recordJobPrinterAssignment({
-                jobId: pJob.id,
-                orderId: pJob.orderId,
-                documentId: pJob.documentId,
-                printerName: targetPrinterName,
-                isColorPrinter: isColorP,
-                status: "printing",
-              });
-              this.activeDispatches.set(pJob.id, {
-                orderId: pJob.orderId,
-                jobId: pJob.id,
-                filename: pJob.document?.originalFilename || "Document",
-                printerName: targetPrinterName,
-                totalPages: pJob.totalPages || pJob.document?.pageCount || 1,
-                isColorPrinter: isColorP,
-              });
-            }
-
-            try {
-              // Bound parallel document downloads to 2 concurrent streams so uncached multi-file batches finish quickly without saturating i3 RAM/network
-              const maxDlConcurrency = Math.min(2, printerJobs.length);
-              const resolvedSlots: Array<{ sourcePath: string; job: ClaimedJob; isLocalCacheHit: boolean }> = new Array(
-                printerJobs.length,
-              );
-              let nextDlIdx = 0;
-              await Promise.all(
-                Array.from({ length: maxDlConcurrency }, async () => {
-                  while (nextDlIdx < printerJobs.length) {
-                    const idx = nextDlIdx++;
-                    const pJob = printerJobs[idx];
-                    const resolved = await this.resolveJobDocumentPath(pJob);
-                    resolvedSlots[idx] = {
-                      sourcePath: resolved.filePath,
-                      job: pJob,
-                      isLocalCacheHit: resolved.isLocalCacheHit,
-                    };
-                  }
-                }),
-              );
-              resolvedItems.push(...resolvedSlots);
-
-              // Resolve manual duplex state BEFORE reportSubmit & reserve printer so crash recovery & step-2 match cleanly
-              for (const rItem of resolvedItems) {
-                const rDoubleSided = (rItem.job.pagesConfig || []).some((c) => c.sideMode === "double_sided");
-                if (
-                  rDoubleSided &&
-                  targetPrinter.capabilities?.duplexSupport !== true &&
-                  (!rItem.job.duplexStep || rItem.job.duplexStep === "none")
-                ) {
-                  rItem.job.duplexStep = "odd";
-                  const pKey = targetPrinterName.toLowerCase();
-                  this.reservedDuplexPrinters.set(pKey, {
-                    orderId: rItem.job.orderId,
-                    jobId: rItem.job.id,
-                    printerName: targetPrinterName,
-                    reservedAt: Date.now(),
-                  });
-                  this.orderToReservedPrinter.set(rItem.job.orderId, pKey);
-                  this.orderToReservedPrinter.set(rItem.job.id, pKey);
-                }
-              }
-
-              await Promise.all(
-                printerJobs.map((pJob) => {
-                  return this.client.reportSubmit(pJob.id, targetPrinterName, pJob.duplexStep);
-                }),
-              );
-
-              batchSubmissionStarted = true;
-              const shouldIncludeSeparator = this.config.enableSeparatorPage !== false;
-              const needsManualDuplexIndividually = printerJobs.some(
-                (pJob) =>
-                  pJob.duplexStep === "even" ||
-                  pJob.duplexStep === "odd" ||
-                  ((pJob.pagesConfig || []).some((c) => c.sideMode === "double_sided") &&
-                    targetPrinter.capabilities?.duplexSupport !== true),
-              );
-
-              let batchPagesSubmitted = 0;
-              if (needsManualDuplexIndividually) {
-                for (let idx = 0; idx < resolvedItems.length; idx++) {
-                  const rItem = resolvedItems[idx];
-                  const singleRes = await prepareAndPrintDocument(rItem.sourcePath, rItem.job, targetPrinterName, undefined, {
-                    includeSeparatorPage: shouldIncludeSeparator && idx === resolvedItems.length - 1,
-                    discoveredPrinter: targetPrinter,
-                  });
-                  if (!singleRes.success) {
-                    throw new Error(singleRes.errorMessage || "Print submission failed.");
-                  }
-                  if (rItem.job.duplexStep === "even") {
-                    const pKey = targetPrinterName.toLowerCase();
-                    this.reservedDuplexPrinters.delete(pKey);
-                    this.orderToReservedPrinter.delete(rItem.job.orderId);
-                    this.orderToReservedPrinter.delete(rItem.job.id);
-                  }
-                  batchPagesSubmitted += singleRes.pagesSubmitted;
-                }
-              } else {
-                // Partition printer batch by (paperSize, sideMode) so mixed A4/A3 or 1-sided/2-sided jobs never share incompatible settings
-                const subBatches: Array<{ key: string; items: typeof resolvedItems }> = [];
-                for (const rItem of resolvedItems) {
-                  const firstCfg = rItem.job.pagesConfig?.[0];
-                  const paperKey = (firstCfg?.paperSize || "a4").toLowerCase();
-                  const hasDuplexCfg = (rItem.job.pagesConfig || []).some((c) => c.sideMode === "double_sided");
-                  const subKey = `${paperKey}::${hasDuplexCfg ? "duplex" : "simplex"}`;
-                  const lastSub = subBatches[subBatches.length - 1];
-                  if (lastSub && lastSub.key === subKey) {
-                    lastSub.items.push(rItem);
-                  } else {
-                    subBatches.push({ key: subKey, items: [rItem] });
-                  }
-                }
-
-                // Cap each chunk to 15 documents so massive multi-photo orders never exhaust V8 RAM on 4GB i3 PCs
-                const MAX_DOCS_PER_BATCH_CHUNK = 15;
-                for (let sIdx = 0; sIdx < subBatches.length; sIdx++) {
-                  const subItems = subBatches[sIdx].items;
-                  const isFinalSubBatch = sIdx === subBatches.length - 1;
-                  for (let chunkStart = 0; chunkStart < subItems.length; chunkStart += MAX_DOCS_PER_BATCH_CHUNK) {
-                    const chunk = subItems.slice(chunkStart, chunkStart + MAX_DOCS_PER_BATCH_CHUNK);
-                    const isFinalChunk = isFinalSubBatch && chunkStart + MAX_DOCS_PER_BATCH_CHUNK >= subItems.length;
-                    const batchResult = await prepareAndPrintBatch(
-                      chunk.map((item) => ({ sourcePath: item.sourcePath, job: item.job })),
-                      targetPrinterName,
-                      {
-                        includeSeparatorPage: shouldIncludeSeparator && isFinalChunk,
-                        discoveredPrinter: targetPrinter,
-                      },
-                    );
-
-                    if (!batchResult.success) {
-                      throw new Error(batchResult.errorMessage || "Print submission failed.");
-                    }
-                    batchPagesSubmitted += batchResult.pagesSubmitted;
-                  }
-                }
-              }
-
-              if (process.platform === "win32" || os.platform() === "win32") {
-                logger.info(
-                  `Continuous print (${printerJobs.length} docs) spooled to "${targetPrinterName}". Waiting for spooler acceptance...`,
-                );
-                const spoolWait = await waitForPhysicalPrintCompletion(targetPrinterName, 25000).catch(() => ({
-                  completed: false,
-                  durationMs: 0,
-                }));
-                if ("errorFlags" in spoolWait && spoolWait.errorFlags) {
-                  throw new Error(`Printer "${targetPrinterName}" reported hardware error: ${spoolWait.errorFlags}`);
-                }
-              }
-
-              for (const pJob of printerJobs) {
-                if (pJob.duplexStep === "odd") continue;
-                try {
-                  await this.client.reportComplete(pJob.id);
-                  this.pendingCompletionJobIds.delete(pJob.id);
-                  this.savePendingCompletionsToDisk();
-                  this.updateJobPrinterStatus(pJob.id, "completed");
-                  logger.info(`Job #${pJob.id.slice(0, 8)} reported as physically COMPLETED to server.`);
-                } catch (compErr) {
-                  this.pendingCompletionJobIds.add(pJob.id);
-                  this.savePendingCompletionsToDisk();
-                  this.updateJobPrinterStatus(pJob.id, "completed");
-                  logger.warn(`Could not report job #${pJob.id.slice(0, 8)} completed (queued for auto-retry):`, {
-                    error: compErr instanceof Error ? compErr.message : String(compErr),
-                  });
-                }
-              }
-
-              this.stats.jobsSubmitted += printerJobs.length;
-              this.stats.totalPagesSubmitted += batchPagesSubmitted;
-              if (heldJobs.length === 0) {
-                this.forcedOrderIds.delete(job.orderId);
-              }
-              logger.info(
-                `✅ Order #${job.orderId.slice(0, 8)}: ${printerJobs.length} document(s) (${batchPagesSubmitted} pages) physically spooled to "${targetPrinterName}".`,
-              );
-              return true;
-            } catch (batchErr) {
-              const errorMsg = batchErr instanceof Error ? batchErr.message : "Print execution error";
-              logger.error(`Print failed for Order #${job.orderId.slice(0, 8)} on "${targetPrinterName}": ${errorMsg}`);
-              for (const pJob of printerJobs) {
-                if (!batchSubmissionStarted) {
-                  this.processedJobIds.delete(`${pJob.id}:${pJob.duplexStep || "standard"}`);
-                }
-                this.updateJobPrinterStatus(pJob.id, "failed");
-                await this.client.reportFailure(pJob.id, errorMsg.slice(0, 500), !batchSubmissionStarted);
-              }
-              this.stats.jobsFailed += printerJobs.length;
-              return false;
-            } finally {
-              this.activePrintingPrinters.delete(targetPrinterName.toLowerCase());
-              for (const pJob of printerJobs) {
-                this.activeDispatches.delete(pJob.id);
-              }
-              for (const item of resolvedItems) {
-                if (!item.isLocalCacheHit && fs.existsSync(item.sourcePath)) {
-                  const toClean = item.sourcePath;
-                  setTimeout(() => {
-                    try {
-                      if (fs.existsSync(toClean)) fs.unlinkSync(toClean);
-                    } catch {}
-                  }, 60000);
-                }
-              }
-            }
-          }),
-        );
-
-        return groupResults.some(Boolean);
-      }
-
-      // Single-document / single-job execution: Plan page-ranges under routing lock
-      const plan = await this.withRoutingLock(async () => {
-        const queueCounts = await this.getEffectivePrinterQueueCounts();
-        const lockBusy = new Set([...this.activePrintingPrinters, ...this.reservedDuplexPrinters.keys()]);
-        if (isDuplexEvenStep && reservedPrinterForJob) {
-          lockBusy.delete(reservedPrinterForJob.toLowerCase());
-        }
-        const assignedInJob = new Set<string>();
-
-        const mapped = groups.map((ranges) => {
-          const thisRangeRequiresColor = ranges[0].colorMode === "color";
-          const reqColor = thisRangeRequiresColor && !allowMonoFallbackForColor;
-          const preferredName = this.getMatchingPreferredPrinter(reqColor, job.defaultPrinter);
-
-          const printer = findBestPrinterForJob(this.discoveredPrinters, {
-            colorMode: reqColor ? "color" : "black_and_white",
-            paperSize: ranges[0].paperSize,
-            preferredName,
-            requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
-            requiresDuplex: isDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep,
-            busyPrinters: lockBusy,
-            allowColorFallbackForMono: false,
-            allowMonoFallbackForColor,
-            allowOffline: false,
-            queueCounts,
-            lastUsedOrder: this.printerLastUsedOrder,
-            loadBalancePools: true,
+            return { ranges, printer };
           });
 
-          if (printer) {
-            const pKey = printer.name.toLowerCase();
-            this.activePrintingPrinters.add(pKey);
-            if (!assignedInJob.has(pKey)) {
-              assignedInJob.add(pKey);
-              this.recordPrinterDispatched(printer.name);
-            }
+          if (needsWaitForBusyPrinter && this.isRunning && Date.now() < singleWaitDeadline) {
+            return null;
           }
 
-          return { ranges, printer };
+          for (const pName of assignedInJob) {
+            const pKey = pName.toLowerCase();
+            this.acquireActivePrinter(pName);
+            acquiredSinglePrinters.add(pKey);
+            this.recordPrinterDispatched(pName);
+          }
+
+          return mapped;
         });
-        return mapped;
-      });
+
+        if (attemptPlan !== null) {
+          plan = attemptPlan;
+          break;
+        }
+
+        signalRouted();
+        await this.waitForPrinterRelease(5000);
+      } while (this.isRunning);
 
       signalRouted();
 
-      const printableParts = plan.filter((part) => part.printer !== null);
-      const heldParts = plan.filter((part) => part.printer === null);
+      try {
+        const printableParts = plan.filter((part) => part.printer !== null);
+        const heldParts = plan.filter((part) => part.printer === null);
 
-      if (printableParts.length === 0) {
-        this.processedJobIds.delete(jobKey);
+        if (printableParts.length === 0) {
+          this.processedJobIds.delete(jobKey);
 
-        const reason = isDuplexEvenStep
-          ? `Reserved printer "${reservedPrinterForJob}" is currently offline or busy. Order will remain on hold for this printer.`
-          : isDoubleSided && !hasHardwareDuplexInShop
-            ? `No compatible printer connected for double-sided request. Request stays on hold.`
-            : isDoubleSided && hasHardwareDuplexInShop
-              ? `Hardware Duplex printer is currently busy printing. Double-sided request is held to print automatically on the duplex printer.`
-              : heldParts.some((p) => p.ranges[0]?.colorMode === "color")
-                ? `No free compatible Color printer is available. Connect a Color printer or click Force Print to print in Black & White.`
-                : `No free physical Black & White printer is available. Request stays on hold.`;
+          const reason = isDuplexEvenStep
+            ? `Reserved printer "${reservedPrinterForJob}" is currently offline or busy. Order will remain on hold for this printer.`
+            : isDoubleSided && !hasHardwareDuplexInShop
+              ? `No compatible printer connected for double-sided request. Request stays on hold.`
+              : isDoubleSided && hasHardwareDuplexInShop
+                ? `Hardware Duplex printer is currently busy printing. Double-sided request is held to print automatically on the duplex printer.`
+                : heldParts.some((p) => p.ranges[0]?.colorMode === "color")
+                  ? `No free compatible Color printer is available. Connect a Color printer or click Force Print to print in Black & White.`
+                  : `No free physical Black & White printer is available. Request stays on hold.`;
 
-        logger.warn(`Job #${job.id.slice(0, 8)} held: ${reason}`);
-        await this.client.reportFailure(job.id, reason, true);
-        this.stats.jobsFailed += 1;
-        return false;
-      }
-
-      if (allowMonoFallbackForColor) {
-        job.allowMonoFallback = true;
-      }
-
-      // Resolve final duplex execution step based on selected printer hardware capability
-      const firstPrinter = printableParts[0]?.printer;
-      const printerSupportsHardwareDuplex = Boolean(firstPrinter?.capabilities?.duplexSupport);
-      if (isDoubleSided) {
-        if (isDuplexEvenStep) {
-          job.duplexStep = "even";
-        } else if (printerSupportsHardwareDuplex) {
-          job.duplexStep = "all";
-        } else {
-          job.duplexStep = "odd";
-          logger.info(
-            `Simplex printer "${firstPrinter?.name}" detected for double-sided Job #${job.id.slice(0, 8)}; routing to manual duplex (Step 1: odd pages).`,
-          );
+          logger.warn(`Job #${job.id.slice(0, 8)} held: ${reason}`);
+          await this.client.reportFailure(job.id, reason, true);
+          this.stats.jobsFailed += 1;
+          return false;
         }
-      }
 
-      // Mark the selected printer(s) as actively printing and record live job -> printer assignment
-      const assignedPartPrinters: string[] = [];
-      const rangeAssignments: Array<{
-        startPage: number;
-        endPage: number;
-        colorMode: string;
-        printerName: string;
-        isColorPrinter: boolean;
-      }> = [];
-      for (const part of printableParts) {
-        if (part.printer) {
-          this.activePrintingPrinters.add(part.printer.name.toLowerCase());
-          assignedPartPrinters.push(part.printer.name);
-          const isColorP = Boolean(part.printer.capabilities?.colorSupport);
-          for (const rng of part.ranges) {
-            rangeAssignments.push({
-              startPage: rng.startPage,
-              endPage: rng.endPage,
-              colorMode: rng.colorMode,
-              printerName: part.printer.name,
-              isColorPrinter: isColorP,
-            });
+        if (allowMonoFallbackForColor) {
+          job.allowMonoFallback = true;
+        }
+
+        // Resolve final duplex execution step based on selected printer hardware capability
+        const firstPrinter = printableParts[0]?.printer;
+        const printerSupportsHardwareDuplex = Boolean(firstPrinter?.capabilities?.duplexSupport);
+        if (isDoubleSided) {
+          if (isDuplexEvenStep) {
+            job.duplexStep = "even";
+          } else if (printerSupportsHardwareDuplex) {
+            job.duplexStep = "all";
+          } else {
+            job.duplexStep = "odd";
+            logger.info(
+              `Simplex printer "${firstPrinter?.name}" detected for double-sided Job #${job.id.slice(0, 8)}; routing to manual duplex (Step 1: odd pages).`,
+            );
           }
         }
-      }
+
+        // Record live job -> printer assignment (printers are already marked active in withRoutingLock)
+        const assignedPartPrinters: string[] = [];
+        const rangeAssignments: Array<{
+          startPage: number;
+          endPage: number;
+          colorMode: string;
+          printerName: string;
+          isColorPrinter: boolean;
+        }> = [];
+        for (const part of printableParts) {
+          if (part.printer) {
+            const pKey = part.printer.name.toLowerCase();
+            if (!acquiredSinglePrinters.has(pKey)) {
+              this.acquireActivePrinter(part.printer.name);
+              acquiredSinglePrinters.add(pKey);
+            }
+            assignedPartPrinters.push(part.printer.name);
+            const isColorP = Boolean(part.printer.capabilities?.colorSupport);
+            for (const rng of part.ranges) {
+              rangeAssignments.push({
+                startPage: rng.startPage,
+                endPage: rng.endPage,
+                colorMode: rng.colorMode,
+                printerName: part.printer.name,
+                isColorPrinter: isColorP,
+              });
+            }
+          }
+        }
       if (printableParts[0]?.printer) {
         const uniquePrinterNames = Array.from(new Set(assignedPartPrinters));
         const primaryPrinter = printableParts[0].printer;
@@ -1880,13 +2042,6 @@ export class AgentDaemon {
         return false;
       } finally {
         this.activeDispatches.delete(job.id);
-        // Unmark active printing status
-        for (const part of printableParts) {
-          if (part.printer) {
-            this.activePrintingPrinters.delete(part.printer.name.toLowerCase());
-          }
-        }
-
         // Clean up temporary download file (do NOT delete persistent local cache file!)
         if (!isLocalCacheHit && fs.existsSync(printFilePath)) {
           const downloadToClean = printFilePath;
@@ -1899,6 +2054,12 @@ export class AgentDaemon {
               // Ignore cleanup failure
             }
           }, 60000);
+        }
+      }
+      } finally {
+        for (const pKey of Array.from(acquiredSinglePrinters)) {
+          acquiredSinglePrinters.delete(pKey);
+          this.releaseActivePrinter(pKey);
         }
       }
     } catch (error) {
@@ -2269,6 +2430,11 @@ export class AgentDaemon {
       this.hasPendingWakeup = true;
       return;
     }
+    // Avoid racing with an in-flight approveCounterOrder HTTP fast-path claim on multi-doc orders
+    if (this.approvingOrderIds.size > 0) {
+      this.scheduleNextPoll(400);
+      return;
+    }
     this.scheduleNextPoll(0);
   }
 
@@ -2411,7 +2577,7 @@ export class AgentDaemon {
   async approveCounterOrder(
     orderId: string,
     duplexStep?: "odd" | "even" | "all",
-    options?: { waitForExecution?: boolean },
+    options?: { waitForExecution?: boolean; forcePrint?: boolean },
   ) {
     if (this.approvingOrderIds.has(orderId)) {
       throw new Error("Order approval is already in progress.");
@@ -2420,11 +2586,15 @@ export class AgentDaemon {
     try {
       // Clear processed keys for this order so re-approving or printing next side can claim and print fresh
       this.clearProcessedJob(orderId);
-      this.forcedOrderIds.add(orderId);
-      while (this.forcedOrderIds.size > 200) {
-        const oldestOrder = this.forcedOrderIds.values().next().value;
-        if (!oldestOrder) break;
-        this.forcedOrderIds.delete(oldestOrder);
+      if (options?.forcePrint === true) {
+        this.forcedOrderIds.add(orderId);
+        while (this.forcedOrderIds.size > 200) {
+          const oldestOrder = this.forcedOrderIds.values().next().value;
+          if (!oldestOrder) break;
+          this.forcedOrderIds.delete(oldestOrder);
+        }
+      } else {
+        this.forcedOrderIds.delete(orderId);
       }
       // Unstick agent if it was marked as processing without an active job
       if (this.isProcessingJob && !this.currentJob) {

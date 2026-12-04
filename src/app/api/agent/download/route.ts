@@ -5,8 +5,13 @@ import { Readable } from "node:stream";
 import path from "node:path";
 import { getAgentDownloadUrl } from "@/lib/env";
 export const runtime = "nodejs";
-export async function GET() {
-  const url = getAgentDownloadUrl();
+export async function GET(request: Request) {
+  const reqUrl = new URL(request.url);
+  const rawVersion = reqUrl.searchParams.get("version")?.trim() || null;
+  if (rawVersion && !/^v\d+\.\d+\.\d+$/.test(rawVersion)) {
+    return NextResponse.json({ error: "Invalid agent version format." }, { status: 400 });
+  }
+  const url = getAgentDownloadUrl(rawVersion);
   if (url) {
     try {
       const target = new URL(url);

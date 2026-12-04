@@ -353,7 +353,7 @@ describe("automatic dispatch safety", () => {
     });
 
     // Shopkeeper clicks Force Print
-    await daemon.approveCounterOrder("order-split", "all");
+    await daemon.approveCounterOrder("order-split", "all", { forcePrint: true });
 
     // On Force Print, mono fallback is allowed, so color job prints on the mono printer
     expect(mocks.submit).toHaveBeenCalledWith("job-color-1", "Test physical printer", undefined);
@@ -420,7 +420,7 @@ describe("automatic dispatch safety", () => {
     });
 
     // Shopkeeper clicks Force Print
-    await daemon.approveCounterOrder("order-mixed", "all");
+    await daemon.approveCounterOrder("order-mixed", "all", { forcePrint: true });
 
     // Both groups are printed on the mono printer
     expect(mocks.print).toHaveBeenCalledTimes(2);
@@ -477,6 +477,176 @@ describe("automatic dispatch safety", () => {
       expect.stringContaining("Black & White printer"),
       true,
     );
+  });
+
+  it("normal Print & Approve never sets mono fallback and routes color print strictly to the Color printer", async () => {
+    const daemon = new AgentDaemon();
+    const colorPrinter = {
+      name: "Epson EcoTank Color",
+      status: "online" as const,
+      capabilities: { colorSupport: true, duplexSupport: false, paperSizes: ["a4"] },
+    };
+    const bwPrinter = {
+      name: "HP LaserJet M1005",
+      status: "online" as const,
+      isDefault: true,
+      capabilities: { colorSupport: false, duplexSupport: false, paperSizes: ["a4"] },
+    };
+    (daemon as unknown as { discoveredPrinters: unknown[] }).discoveredPrinters = [bwPrinter, colorPrinter];
+
+    mocks.findBestPrinter.mockImplementation((_printers: unknown[], req: { colorMode?: string }) => {
+      if (req?.colorMode === "color") return colorPrinter;
+      return bwPrinter;
+    });
+
+    mocks.approve.mockResolvedValue({
+      success: true,
+      claimedJob: {
+        id: "job-color-normal",
+        orderId: "order-color-normal",
+        defaultPrinter: "HP LaserJet M1005",
+        document: { id: "doc-color-normal", originalFilename: "poster.pdf", pageCount: 1 },
+        pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "color", paperSize: "a4" }],
+      },
+    });
+
+    await daemon.approveCounterOrder("order-color-normal", "all");
+
+    expect(mocks.findBestPrinter).toHaveBeenCalledWith(
+      expect.any(Array),
+      expect.objectContaining({
+        colorMode: "color",
+        allowMonoFallbackForColor: false,
+      }),
+    );
+    expect(mocks.submit).toHaveBeenCalledWith("job-color-normal", "Epson EcoTank Color", undefined);
+    expect(mocks.print).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ id: "job-color-normal" }),
+      "Epson EcoTank Color",
+      expect.any(Array),
+      expect.any(Object),
+    );
+    expect(mocks.complete).toHaveBeenCalledWith("job-color-normal");
+  });
+
+  it("holds color job on normal Print & Approve when only B&W printer is connected, and still prefers Color printer on Force Print when available", async () => {
+    const daemon = new AgentDaemon();
+    mocks.approve.mockResolvedValue({
+      success: true,
+      claimedJob: {
+        id: "job-color-only",
+        orderId: "order-color-hold",
+        defaultPrinter: null,
+        document: { id: "doc-c", originalFilename: "color.pdf", pageCount: 1 },
+        pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "color", paperSize: "a4" }],
+      },
+    });
+
+    // Normal Print & Approve without Force Print holds instead of silently printing B&W
+    await daemon.approveCounterOrder("order-color-hold", "all");
+    expect(mocks.print).not.toHaveBeenCalled();
+    expect(mocks.failure).toHaveBeenCalledWith(
+      "job-color-only",
+      expect.stringContaining("No free compatible Color printer is available"),
+      true,
+    );
+
+    // On Force Print, still requests colorMode: "color" with allowMonoFallbackForColor: true so Color printer wins if present
+    const colorPrinter = {
+      name: "Canon Color",
+      status: "online" as const,
+      capabilities: { colorSupport: true, duplexSupport: false },
+    };
+    mocks.findBestPrinter.mockImplementation((_printers: unknown[], req: { colorMode?: string }) =>
+      req?.colorMode === "color" ? colorPrinter : null,
+    );
+    await daemon.approveCounterOrder("order-color-hold", "all", { forcePrint: true });
+    expect(mocks.findBestPrinter).toHaveBeenCalledWith(
+      expect.any(Array),
+      expect.objectContaining({
+        colorMode: "color",
+        allowMonoFallbackForColor: true,
+      }),
+    );
+    expect(mocks.submit).toHaveBeenCalledWith("job-color-only", "Canon Color", undefined);
+  });
+
+  it("queues and prints second PDF cleanly when the only matching printer is busy printing first PDF (no Print Held)", async () => {
+    const daemon = new AgentDaemon();
+    const bwPrinter = {
+      name: "HP LaserJet M1005",
+      status: "online" as const,
+      isDefault: true,
+      capabilities: { colorSupport: false, duplexSupport: false, paperSizes: ["a4"] },
+    };
+    const colorPrinter = {
+      name: "Epson EcoTank Color",
+      status: "online" as const,
+      capabilities: { colorSupport: true, duplexSupport: false, paperSizes: ["a4"] },
+    };
+    const internals = daemon as unknown as {
+      isRunning: boolean;
+      discoveredPrinters: unknown[];
+      executeClaimedJob: (job: unknown, onRouted?: () => void) => Promise<boolean>;
+    };
+    internals.isRunning = true;
+    internals.discoveredPrinters = [bwPrinter, colorPrinter];
+
+    mocks.findBestPrinter.mockImplementation(
+      (_printers: unknown[], req: { colorMode?: string; busyPrinters?: Set<string> }) => {
+        const busy = req?.busyPrinters || new Set<string>();
+        if (req?.colorMode === "black_and_white" && !busy.has(bwPrinter.name.toLowerCase())) {
+          return bwPrinter;
+        }
+        return null;
+      },
+    );
+
+    let finishFirstPrint!: () => void;
+    const firstPrintGate = new Promise<void>((resolve) => {
+      finishFirstPrint = resolve;
+    });
+
+    mocks.print.mockImplementationOnce(async () => {
+      await firstPrintGate;
+      return { success: true, pagesSubmitted: 1 };
+    });
+    mocks.print.mockImplementationOnce(async () => ({ success: true, pagesSubmitted: 1 }));
+
+    const job1 = {
+      id: "job-pdf-1",
+      orderId: "order-pdf-1",
+      defaultPrinter: "HP LaserJet M1005",
+      document: { id: "doc-pdf-1", originalFilename: "first.pdf", pageCount: 1 },
+      pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4" }],
+    };
+    const job2 = {
+      id: "job-pdf-2",
+      orderId: "order-pdf-2",
+      defaultPrinter: "HP LaserJet M1005",
+      document: { id: "doc-pdf-2", originalFilename: "second.pdf", pageCount: 1 },
+      pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4" }],
+    };
+
+    const p1 = internals.executeClaimedJob(job1);
+    await vi.waitFor(() => expect(mocks.submit).toHaveBeenCalledWith("job-pdf-1", "HP LaserJet M1005", undefined));
+
+    // Dispatch second B&W PDF while HP LaserJet is busy printing the first PDF
+    const p2 = internals.executeClaimedJob(job2);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Must wait cleanly instead of failing/holding job-pdf-2
+    expect(mocks.failure).not.toHaveBeenCalled();
+
+    finishFirstPrint();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBe(true);
+    expect(r2).toBe(true);
+    expect(mocks.failure).not.toHaveBeenCalled();
+    expect(mocks.complete).toHaveBeenCalledWith("job-pdf-1");
+    expect(mocks.complete).toHaveBeenCalledWith("job-pdf-2");
+    internals.isRunning = false;
   });
 });
 

@@ -51,7 +51,11 @@ export function getRazorpayServerEnv() {
   };
 }
 
-export function getAgentDownloadUrl(): string {
+export function getAgentDownloadUrl(versionTag?: string | null): string {
+  const cleanTag = versionTag?.trim();
+  if (cleanTag && /^v\d+\.\d+\.\d+$/.test(cleanTag)) {
+    return `https://github.com/RD-TCK/Printsathi/releases/download/${cleanTag}/PrintivaAgent.exe`;
+  }
   const envUrl = process.env.AGENT_DOWNLOAD_URL?.trim();
   if (envUrl) {
     return envUrl.replace(/PrintSaathiAgent\.exe/gi, "PrintivaAgent.exe");

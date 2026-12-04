@@ -931,4 +931,92 @@ describe("agent dashboard status", () => {
     expect(errHtml).not.toContain("localhost:3000");
     expect(errHtml).not.toContain("switchToLocal");
   });
+
+  it("sends forcePrint=false for Print & Approve and forcePrint=true for Force Print", async () => {
+    const server = new AgentWebServer();
+    const html = (server as unknown as { getDashboardHtml(): string }).getDashboardHtml();
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+
+    const elements = new Map<string, Record<string, unknown>>();
+    const approveCalls: Array<{ orderId?: string; duplexStep?: string; forcePrint?: boolean }> = [];
+    const queueData = {
+      queue: [
+        {
+          id: "order-color-awaiting",
+          tokenNumber: 9,
+          status: "awaiting_payment",
+          sideMode: "single_sided",
+          totalAmount: 10,
+          totalPages: 1,
+          blackAndWhitePages: 0,
+          colorPages: 1,
+          remainingSeconds: 3500,
+          isExpired: false,
+          documents: [{ filename: "color_flyer.pdf", pageCount: 1 }],
+          jobs: [],
+        },
+        {
+          id: "order-color-held",
+          tokenNumber: 10,
+          status: "paid",
+          sideMode: "single_sided",
+          totalAmount: 10,
+          totalPages: 1,
+          blackAndWhitePages: 0,
+          colorPages: 1,
+          remainingSeconds: 3500,
+          isExpired: false,
+          documents: [{ filename: "color_held.pdf", pageCount: 1 }],
+          jobs: [{ id: "job-held", status: "failed", failureReason: "No Color printer", totalPages: 1 }],
+        },
+      ],
+    };
+
+    const context = vm.createContext({
+      document: {
+        getElementById: (id: string) => {
+          if (!elements.has(id)) elements.set(id, { style: {} });
+          return elements.get(id);
+        },
+      },
+      fetch: async (url: string, init?: { body?: string }) => {
+        if (url === "/api/approve-counter-order") {
+          approveCalls.push(JSON.parse(init?.body || "{}"));
+          return { ok: true, json: async () => ({ success: true }) };
+        }
+        if (url === "/api/counter-queue") {
+          return { ok: true, json: async () => structuredClone(queueData) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            isPaired: true,
+            isConnected: true,
+            printers: [],
+            activeDispatches: [],
+            stats: { jobsProcessed: 0, jobsSubmitted: 0, jobsFailed: 0, totalPagesSubmitted: 0 },
+            recentLogs: [],
+          }),
+        };
+      },
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      window: {},
+    });
+
+    new vm.Script(script!).runInContext(context);
+    await vm.runInContext("refreshCounterQueue()", context);
+    const listHtml = elements.get("counterQueueList")?.innerHTML as string;
+
+    // Awaiting order button omits forcePrint (defaults to false); Print Held Force Print passes true
+    expect(listHtml).toContain("approveCounterOrder('order-color-awaiting', 'all', this)");
+    expect(listHtml).toContain("approveCounterOrder('order-color-held', 'all', this, true)");
+
+    await vm.runInContext("approveCounterOrder('order-color-awaiting', 'all', null)", context);
+    await vm.runInContext("approveCounterOrder('order-color-held', 'all', null, true)", context);
+
+    expect(approveCalls[0]).toEqual({ orderId: "order-color-awaiting", duplexStep: "all", forcePrint: false });
+    expect(approveCalls[1]).toEqual({ orderId: "order-color-held", duplexStep: "all", forcePrint: true });
+  });
 });

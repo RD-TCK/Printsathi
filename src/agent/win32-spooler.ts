@@ -123,6 +123,9 @@ public static class PrintivaWin32Spooler {
   [DllImport("winspool.drv", SetLastError = true)]
   private static extern bool ClosePrinter(IntPtr hPrinter);
 
+  [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern int DeviceCapabilities(string pDevice, string pPort, ushort fwCapability, IntPtr pOutput, IntPtr pDevMode);
+
   [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern IntPtr SetupDiGetClassDevs(
     ref Guid ClassGuid,
@@ -289,6 +292,9 @@ public static class PrintivaWin32Spooler {
         string name = info.pPrinterName != IntPtr.Zero ? Marshal.PtrToStringUni(info.pPrinterName) : "";
         if (string.IsNullOrWhiteSpace(name)) continue;
 
+        string trimmedName = name.Trim();
+        string portName = info.pPortName != IntPtr.Zero ? Marshal.PtrToStringUni(info.pPortName) : "";
+
         int? dmColor = null;
         bool? dmDuplex = null;
         if (info.pDevMode != IntPtr.Zero) {
@@ -299,14 +305,27 @@ public static class PrintivaWin32Spooler {
           } catch {}
         }
 
+        // Hardware capabilities via Win32 DeviceCapabilities (immune to Windows Grayscale/Simplex default Printing Preferences)
+        try {
+          const ushort DC_DUPLEX = 7;
+          const ushort DC_COLORDEVICE = 32;
+          int colorCap = DeviceCapabilities(trimmedName, portName, DC_COLORDEVICE, IntPtr.Zero, IntPtr.Zero);
+          if (colorCap > 0) dmColor = 2;
+          else if (colorCap == 0) dmColor = 1;
+
+          int duplexCap = DeviceCapabilities(trimmedName, portName, DC_DUPLEX, IntPtr.Zero, IntPtr.Zero);
+          if (duplexCap > 0) dmDuplex = true;
+          else if (duplexCap == 0) dmDuplex = false;
+        } catch {}
+
         result.Add(new PrinterEntry {
-          Name = name.Trim(),
+          Name = trimmedName,
           DriverName = info.pDriverName != IntPtr.Zero ? Marshal.PtrToStringUni(info.pDriverName) : "",
-          PortName = info.pPortName != IntPtr.Zero ? Marshal.PtrToStringUni(info.pPortName) : "",
+          PortName = portName,
           Attributes = info.Attributes,
           Status = info.Status,
           cJobs = info.cJobs,
-          IsDefault = !string.IsNullOrEmpty(defaultName) && string.Equals(name.Trim(), defaultName.Trim(), StringComparison.OrdinalIgnoreCase),
+          IsDefault = !string.IsNullOrEmpty(defaultName) && string.Equals(trimmedName, defaultName.Trim(), StringComparison.OrdinalIgnoreCase),
           WorkOffline = (info.Attributes & PRINTER_ATTRIBUTE_WORK_OFFLINE) != 0,
           Color = dmColor,
           Duplex = dmDuplex

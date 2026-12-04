@@ -273,13 +273,17 @@ export class AgentWebServer {
       const body = await this.readJsonBody(req);
       const orderId = String(body?.orderId || "");
       const duplexStep = body?.duplexStep as "odd" | "even" | "all" | undefined;
+      const forcePrint = Boolean(body?.forcePrint);
       if (!orderId) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Missing orderId" }));
         return;
       }
       try {
-        const data = await agentDaemon.approveCounterOrder(orderId, duplexStep, { waitForExecution: false });
+        const data = await agentDaemon.approveCounterOrder(orderId, duplexStep, {
+          waitForExecution: false,
+          forcePrint,
+        });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(data));
       } catch (err) {
@@ -2075,13 +2079,14 @@ export class AgentWebServer {
       }
     }
 
-    async function approveCounterOrder(orderId, duplexStep, btnEl) {
+    async function approveCounterOrder(orderId, duplexStep, btnEl, forcePrint) {
       if (approvingOrderIds.has(orderId)) return;
       if (typeof duplexStep === 'object' && duplexStep !== null && !btnEl) {
         btnEl = duplexStep;
         duplexStep = 'all';
       }
       duplexStep = duplexStep || 'all';
+      var isForcePrint = Boolean(forcePrint);
       approvingOrderIds.add(orderId);
       queueMutationSeq++;
       queueErrorNotice = null;
@@ -2113,7 +2118,7 @@ export class AgentWebServer {
         const res = await fetch('/api/approve-counter-order', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ orderId, duplexStep })
+          body: JSON.stringify({ orderId, duplexStep, forcePrint: isForcePrint })
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && (data.success || !data.error)) {
@@ -2437,7 +2442,7 @@ export class AgentWebServer {
           actionHtml = [
             '<span style="font-size:11px; font-weight:700; color:#dc2626; background:#fef2f2; border:1px solid #fca5a5; padding:5px 8px; border-radius:7px; display:inline-flex; align-items:center; gap:4px; white-space:nowrap;">⚠️ Print Held</span>',
             '<button type="button" class="btn-primary" style="width:auto; padding:5px 12px; font-size:11.5px; font-weight:700; background:#059669; border-color:#059669; cursor:pointer;" onclick="approveCounterOrder(',
-            "'", safeOrderId, "', 'all', this",
+            "'", safeOrderId, "', 'all', this, true",
             ')">🖨️ Force Print</button>',
             '<button type="button" class="btn-secondary" style="font-size:11px; padding:5px 8px; cursor:pointer;" onclick="completeCounterOrder(',
             "'", safeOrderId, "', this",
@@ -2450,7 +2455,7 @@ export class AgentWebServer {
           actionHtml = [
             '<span style="font-size:11.5px; font-weight:700; color:#2563eb; background:#eff6ff; border:1px solid #bfdbfe; padding:5px 9px; border-radius:7px; display:inline-flex; align-items:center; gap:5px; white-space:nowrap;">⏳ Processing...</span>',
             '<button type="button" class="btn-primary" style="width:auto; padding:5px 10px; font-size:11px;" onclick="approveCounterOrder(',
-            "'", safeOrderId, "', 'all', this",
+            "'", safeOrderId, "', 'all', this, true",
             ')">🖨️ Force Print</button>',
             '<button type="button" class="btn-secondary" style="font-size:11px; padding:5px 8px; cursor:pointer;" onclick="completeCounterOrder(',
             "'", safeOrderId, "', this",

@@ -238,29 +238,43 @@ export async function POST(request: Request) {
 
       let claimedJobsList: NonNullable<typeof candidateJobs> = [];
       if (candidateJobs && candidateJobs.length > 0) {
-        const claimUpdates = await Promise.all(
-          candidateJobs.map(async (job) => {
-            const nextAttempts = (job.print_attempts || 0) + 1;
-            const { data: claimedRow } = await adminClient
-              .from("print_jobs")
-              .update({
-                status: "claimed",
-                claimed_by_agent_id: agentAuth.agent.id,
-                claimed_at: nowIso,
-                claim_expires_at: expiresAt,
-                print_attempts: nextAttempts,
-                failure_reason: null,
-                updated_at: nowIso,
-              })
-              .eq("id", job.id)
-              .eq("status", "queued")
-              .select("id")
-              .maybeSingle();
-            return claimedRow ? { ...job, print_attempts: nextAttempts } : null;
-          }),
-        );
+        // Group by nextAttempts (typically all 1) so multi-PDF orders claim atomically in one UPDATE without splitting siblings
+        const byNextAttempt = new Map<number, typeof candidateJobs>();
+        for (const job of candidateJobs) {
+          const nextAttempts = (job.print_attempts || 0) + 1;
+          const bucket = byNextAttempt.get(nextAttempts) || [];
+          bucket.push(job);
+          byNextAttempt.set(nextAttempts, bucket);
+        }
 
-        claimedJobsList = claimUpdates.filter((row): row is NonNullable<typeof row> => row !== null);
+        const claimedIdSet = new Set<string>();
+        for (const [nextAttempts, bucket] of byNextAttempt.entries()) {
+          const { data: claimedRows } = await adminClient
+            .from("print_jobs")
+            .update({
+              status: "claimed",
+              claimed_by_agent_id: agentAuth.agent.id,
+              claimed_at: nowIso,
+              claim_expires_at: expiresAt,
+              print_attempts: nextAttempts,
+              failure_reason: null,
+              updated_at: nowIso,
+            })
+            .in(
+              "id",
+              bucket.map((j) => j.id),
+            )
+            .eq("status", "queued")
+            .select("id");
+
+          for (const row of claimedRows || []) {
+            claimedIdSet.add(row.id);
+          }
+        }
+
+        claimedJobsList = candidateJobs
+          .filter((job) => claimedIdSet.has(job.id))
+          .map((job) => ({ ...job, print_attempts: (job.print_attempts || 0) + 1 }));
 
         if (claimedJobsList.length > 0) {
           await adminClient
