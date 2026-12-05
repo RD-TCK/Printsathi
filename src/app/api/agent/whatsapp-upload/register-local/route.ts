@@ -165,8 +165,9 @@ export async function POST(request: Request) {
       }),
     );
 
-    // 2. Batch insert documents pointing to local storage
-    const documentsToInsert = documents.map((doc) => ({
+    // 2. Batch insert documents pointing to local storage with strictly monotonic created_at ordering
+    const docInsertBaseMs = Date.now();
+    const documentsToInsert = documents.map((doc, idx) => ({
       id: doc.id,
       shop_id: shop.id,
       order_id: orderId,
@@ -178,6 +179,7 @@ export async function POST(request: Request) {
       processing_status: "ready",
       normalized_storage_path: `local://${doc.id}.pdf`,
       normalized_mime_type: "application/pdf",
+      created_at: new Date(docInsertBaseMs + idx).toISOString(),
     }));
 
     const { error: insertError } = await client.from("documents").insert(documentsToInsert);

@@ -648,5 +648,163 @@ describe("automatic dispatch safety", () => {
     expect(mocks.complete).toHaveBeenCalledWith("job-pdf-2");
     internals.isRunning = false;
   });
+
+  it("enforces strict per-token printer lock across sequential jobs of the same order instead of splitting across printers", async () => {
+    const daemon = new AgentDaemon();
+    const bw1 = {
+      name: "HP B&W 1",
+      status: "online" as const,
+      isDefault: true,
+      capabilities: { colorSupport: false, duplexSupport: false, paperSizes: ["a4"] },
+    };
+    const bw2 = {
+      name: "HP B&W 2",
+      status: "online" as const,
+      isDefault: false,
+      capabilities: { colorSupport: false, duplexSupport: false, paperSizes: ["a4"] },
+    };
+    const internals = daemon as unknown as {
+      discoveredPrinters: unknown[];
+      executeClaimedJob: (job: unknown, onRouted?: () => void) => Promise<boolean>;
+    };
+    internals.discoveredPrinters = [bw1, bw2];
+
+    // Mock load-balanced routing: returns HP B&W 1 first, would rotate to HP B&W 2 unless requiredPrinterName locks it
+    mocks.findBestPrinter.mockImplementation(
+      (_printers: unknown[], req: { requiredPrinterName?: string | null; lastUsedOrder?: Map<string, number> }) => {
+        if (req?.requiredPrinterName) {
+          return [bw1, bw2].find((p) => p.name.toLowerCase() === req.requiredPrinterName!.toLowerCase()) || null;
+        }
+        const used1 = req?.lastUsedOrder?.get(bw1.name.toLowerCase()) || 0;
+        return used1 > 0 ? bw2 : bw1;
+      },
+    );
+
+    const tokenOrderJob1 = {
+      id: "token-job-1",
+      orderId: "token-order-99",
+      defaultPrinter: "HP B&W 1",
+      document: { id: "tdoc-1", originalFilename: "part1.pdf", pageCount: 1 },
+      pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4" }],
+    };
+    const tokenOrderJob2 = {
+      id: "token-job-2",
+      orderId: "token-order-99",
+      defaultPrinter: "HP B&W 1",
+      document: { id: "tdoc-2", originalFilename: "part2.pdf", pageCount: 1 },
+      pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4" }],
+    };
+
+    await internals.executeClaimedJob(tokenOrderJob1);
+    await internals.executeClaimedJob(tokenOrderJob2);
+
+    // Both jobs of token-order-99 MUST print on HP B&W 1, never splitting onto HP B&W 2
+    expect(mocks.submit).toHaveBeenNthCalledWith(1, "token-job-1", "HP B&W 1", undefined);
+    expect(mocks.submit).toHaveBeenNthCalledWith(2, "token-job-2", "HP B&W 1", undefined);
+  });
+
+  it("binds mixed simplex + duplex B&W files in the same token strictly onto the duplex-capable B&W printer", async () => {
+    const daemon = new AgentDaemon();
+    const simplexBw = {
+      name: "HP Simplex",
+      status: "online" as const,
+      isDefault: true,
+      capabilities: { colorSupport: false, duplexSupport: false, paperSizes: ["a4"] },
+    };
+    const duplexBw = {
+      name: "Brother Duplex",
+      status: "online" as const,
+      isDefault: false,
+      capabilities: { colorSupport: false, duplexSupport: true, paperSizes: ["a4"] },
+    };
+    const internals = daemon as unknown as {
+      discoveredPrinters: unknown[];
+      executeClaimedJob: (job: unknown) => Promise<boolean>;
+    };
+    internals.discoveredPrinters = [simplexBw, duplexBw];
+
+    mocks.findBestPrinter.mockImplementation((printers: typeof internals.discoveredPrinters, req: { requiresDuplex?: boolean }) => {
+      const list = printers as Array<typeof simplexBw>;
+      if (req?.requiresDuplex) {
+        return list.find((p) => p.capabilities.duplexSupport) || null;
+      }
+      return list[0] || null;
+    });
+
+    const mixedTokenOrder = {
+      id: "mix-doc-1",
+      orderId: "order-mixed-duplex",
+      defaultPrinter: "HP Simplex",
+      document: { id: "mdoc-1", originalFilename: "cover.pdf", pageCount: 1 },
+      pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4", sideMode: "single_sided" }],
+      siblingJobs: [
+        {
+          id: "mix-doc-2",
+          orderId: "order-mixed-duplex",
+          defaultPrinter: "HP Simplex",
+          document: { id: "mdoc-2", originalFilename: "notes.pdf", pageCount: 2 },
+          pagesConfig: [{ startPage: 1, endPage: 2, colorMode: "black_and_white", paperSize: "a4", sideMode: "double_sided" }],
+        },
+      ],
+    };
+
+    const ok = await internals.executeClaimedJob(mixedTokenOrder);
+    expect(ok).toBe(true);
+    // Entire B&W token binds strictly to Brother Duplex (simplex then duplex sub-batch, never split onto HP Simplex)
+    expect(mocks.printBatch).toHaveBeenCalledTimes(2);
+    expect(mocks.printBatch.mock.calls[0][1]).toBe("Brother Duplex");
+    expect(mocks.printBatch.mock.calls[1][1]).toBe("Brother Duplex");
+    expect(mocks.printBatch.mock.calls[0][0].map((i: { job: { id: string } }) => i.job.id)).toEqual(["mix-doc-1"]);
+    expect(mocks.printBatch.mock.calls[1][0].map((i: { job: { id: string } }) => i.job.id)).toEqual(["mix-doc-2"]);
+    expect(mocks.submit).toHaveBeenCalledWith("mix-doc-1", "Brother Duplex", undefined);
+    expect(mocks.submit).toHaveBeenCalledWith("mix-doc-2", "Brother Duplex", undefined);
+  });
+
+  it("isolates a single broken document in a 3-file sequential batch so valid files still print in order", async () => {
+    const daemon = new AgentDaemon();
+    const internals = daemon as unknown as {
+      executeClaimedJob: (job: unknown) => Promise<boolean>;
+    };
+
+    // Document 1 succeeds, Document 2 fails download, Document 3 succeeds
+    mocks.download
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("Missing corrupted stream"))
+      .mockResolvedValueOnce(undefined);
+
+    const threeFileOrder = {
+      id: "seq-job-1",
+      orderId: "seq-order-3",
+      defaultPrinter: null,
+      document: { id: "sdoc-1", originalFilename: "01.pdf", pageCount: 1 },
+      pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4" }],
+      siblingJobs: [
+        {
+          id: "seq-job-2",
+          orderId: "seq-order-3",
+          defaultPrinter: null,
+          document: { id: "sdoc-2", originalFilename: "02_bad.pdf", pageCount: 1 },
+          pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4" }],
+        },
+        {
+          id: "seq-job-3",
+          orderId: "seq-order-3",
+          defaultPrinter: null,
+          document: { id: "sdoc-3", originalFilename: "03.pdf", pageCount: 1 },
+          pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4" }],
+        },
+      ],
+    };
+
+    const ok = await internals.executeClaimedJob(threeFileOrder);
+    expect(ok).toBe(true);
+    // Only broken file failed; files 1 and 3 printed in sequence and completed
+    expect(mocks.failure).toHaveBeenCalledTimes(1);
+    expect(mocks.failure).toHaveBeenCalledWith("seq-job-2", expect.stringContaining("Missing corrupted stream"), true);
+    expect(mocks.complete).toHaveBeenCalledWith("seq-job-1");
+    expect(mocks.complete).toHaveBeenCalledWith("seq-job-3");
+    const printedIds = (mocks.printBatch.mock.calls[0][0] as Array<{ job: { id: string } }>).map((x) => x.job.id);
+    expect(printedIds).toEqual(["seq-job-1", "seq-job-3"]);
+  });
 });
 

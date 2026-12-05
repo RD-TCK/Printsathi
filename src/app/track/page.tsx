@@ -230,27 +230,31 @@ function TrackResultCard({ data }: { data: TrackResult }) {
 
   return (
     <div className="space-y-4">
-      {/* Counter Token Banner if applicable */}
-      {isCounter && data.tokenNumber ? (
-        <div className={`rounded-2xl border-2 p-5 shadow-xs ${isExpired || isCancelled ? "border-slate-300 bg-slate-100 text-slate-800" : "border-emerald-300 bg-emerald-50/80 text-emerald-950"}`}>
+      {/* Token Banner if assigned (Counter or Paid Order) */}
+      {data.tokenNumber ? (
+        <div className={`rounded-2xl border-2 p-5 shadow-xs ${(isCounter && isExpired) || isCancelled ? "border-slate-300 bg-slate-100 text-slate-800" : "border-emerald-300 bg-emerald-50/80 text-emerald-950"}`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <span className={`text-xs font-bold uppercase tracking-wider ${isExpired || isCancelled ? "text-slate-600" : "text-emerald-700"}`}>
-                Pay at Counter Token
+              <span className={`text-xs font-bold uppercase tracking-wider ${(isCounter && isExpired) || isCancelled ? "text-slate-600" : "text-emerald-700"}`}>
+                {isCounter ? "Pay at Counter Token" : "Pickup Token"}
               </span>
-              <p className={`mt-0.5 text-3xl font-black font-mono ${isExpired || isCancelled ? "text-slate-700" : "text-emerald-800"}`}>
+              <p className={`mt-0.5 text-3xl font-black font-mono ${(isCounter && isExpired) || isCancelled ? "text-slate-700" : "text-emerald-800"}`}>
                 #{data.tokenNumber}
               </p>
             </div>
             <div className="text-right text-xs">
-              <span className="block font-semibold">Show Token #{data.tokenNumber} at counter</span>
+              <span className="block font-semibold">
+                {isCounter ? `Show Token #${data.tokenNumber} at counter` : `Collect printout with Token #${data.tokenNumber}`}
+              </span>
               <span className="text-[11px] opacity-80">
                 {isCancelled
                   ? "Order Cancelled"
-                  : isExpired
+                  : isCounter && isExpired
                     ? "Token Expired (1-hour validity passed)"
                     : isVerified
-                      ? "Payment Collected & Approved"
+                      ? isCounter
+                        ? "Payment Collected & Approved"
+                        : "Paid Online & Queued for Print"
                       : "Awaiting Shopkeeper Approval"}
               </span>
             </div>
@@ -299,7 +303,7 @@ function TrackResultCard({ data }: { data: TrackResult }) {
           </p>
           <p className="text-sm text-slate-500">
             Order #{data.publicId} · {data.shopName}
-            {isCounter && data.tokenNumber ? ` · Token #${data.tokenNumber}` : ""}
+            {data.tokenNumber ? ` · Token #${data.tokenNumber}` : ""}
           </p>
         </div>
       </div>

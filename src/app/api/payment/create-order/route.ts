@@ -86,7 +86,7 @@ export async function POST(request: Request) {
   // 2. Fetch order and verify authorization
   const { data: order, error: orderError } = await adminClient
     .from("orders")
-    .select("id, public_id, shop_id, customer_id, status, total_amount, currency, expires_at, payment_mode, guest_access_token_hash")
+    .select("id, public_id, shop_id, customer_id, status, token_number, total_amount, currency, expires_at, payment_mode, guest_access_token_hash")
     .eq("id", orderId)
     .eq("shop_id", shop.id)
     .maybeSingle();
@@ -131,8 +131,9 @@ export async function POST(request: Request) {
       .maybeSingle();
     if (error) return NextResponse.json({ error: "Could not check the existing payment." }, { status: 500 });
     if (payment && payment.status === "verified") {
+      let releaseResult: { tokenNumber: number | null; status: string };
       try {
-        await releasePaidOrder(adminClient, order.id);
+        releaseResult = await releasePaidOrder(adminClient, order.id);
       } catch {
         return NextResponse.json(
           { error: "Test payment recorded. Retry to release the print queue." },
@@ -144,6 +145,7 @@ export async function POST(request: Request) {
         mock: true,
         verified: true,
         publicOrderId: order.public_id,
+        tokenNumber: releaseResult.tokenNumber ?? order.token_number ?? null,
         paymentId: payment.provider_payment_id,
         amountRupees: Number(order.total_amount),
         currency: order.currency,
@@ -154,7 +156,13 @@ export async function POST(request: Request) {
   // 3. Check order status — never re-charge an already paid or completed order
   if (["paid", "completed", "printing", "partially_printed"].includes(order.status)) {
     return NextResponse.json(
-      { error: "This order has already been paid for.", status: order.status, alreadyPaid: true },
+      {
+        error: "This order has already been paid for.",
+        status: order.status,
+        alreadyPaid: true,
+        publicOrderId: order.public_id,
+        tokenNumber: order.token_number ?? null,
+      },
       { status: 409 },
     );
   }
@@ -316,8 +324,9 @@ export async function POST(request: Request) {
         currency: "INR",
         raw_payload: { money_collected: false },
       });
+    let releaseResult: { tokenNumber: number | null; status: string };
     try {
-      await releasePaidOrder(adminClient, order.id);
+      releaseResult = await releasePaidOrder(adminClient, order.id);
     } catch {
       return NextResponse.json({ error: "Test payment recorded. Retry to release the print queue." }, { status: 503 });
     }
@@ -326,6 +335,7 @@ export async function POST(request: Request) {
       mock: true,
       verified: true,
       publicOrderId: order.public_id,
+      tokenNumber: releaseResult.tokenNumber ?? order.token_number ?? null,
       paymentId,
       amountRupees: authoritativeTotal,
       currency: "INR",
@@ -363,7 +373,12 @@ export async function POST(request: Request) {
   if (existingPayment) {
     if (existingPayment.status === "verified") {
       return NextResponse.json(
-        { error: "Payment for this order has already been verified.", alreadyPaid: true },
+        {
+          error: "Payment for this order has already been verified.",
+          alreadyPaid: true,
+          publicOrderId: order.public_id,
+          tokenNumber: order.token_number ?? null,
+        },
         { status: 409 },
       );
     }

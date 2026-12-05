@@ -1019,4 +1019,135 @@ describe("agent dashboard status", () => {
     expect(approveCalls[0]).toEqual({ orderId: "order-color-awaiting", duplexStep: "all", forcePrint: false });
     expect(approveCalls[1]).toEqual({ orderId: "order-color-held", duplexStep: "all", forcePrint: true });
   });
+
+  it("opens edit config modal for awaiting counter orders and posts updated ranges to /api/edit-counter-order", async () => {
+    const server = new AgentWebServer();
+    const html = (server as unknown as { getDashboardHtml(): string }).getDashboardHtml();
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+
+    const elements = new Map<string, Record<string, unknown>>();
+    const editCalls: Array<{ orderId?: string; previewOnly?: boolean; documents?: unknown[] }> = [];
+    const queueData = {
+      queue: [
+        {
+          id: "order-edit-1",
+          tokenNumber: 21,
+          status: "awaiting_payment",
+          sideMode: "single_sided",
+          totalAmount: 4,
+          totalPages: 2,
+          blackAndWhitePages: 2,
+          colorPages: 0,
+          remainingSeconds: 3400,
+          isExpired: false,
+          documents: [{ id: "doc-edit-1", filename: "assignment.pdf", pageCount: 2 }],
+          jobs: [
+            {
+              id: "job-edit-1",
+              documentId: "doc-edit-1",
+              status: "awaiting_payment",
+              totalPages: 2,
+              duplexStep: "none",
+              pages: [
+                {
+                  startPage: 1,
+                  endPage: 2,
+                  copies: 1,
+                  sideMode: "single_sided",
+                  colorMode: "black_and_white",
+                  paperSize: "a4",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const context = vm.createContext({
+      document: {
+        getElementById: (id: string) => {
+          if (!elements.has(id)) elements.set(id, { style: {} });
+          return elements.get(id);
+        },
+      },
+      fetch: async (url: string, init?: { body?: string }) => {
+        if (url === "/api/edit-counter-order") {
+          editCalls.push(JSON.parse(init?.body || "{}"));
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              orderId: "order-edit-1",
+              tokenNumber: 21,
+              totalAmount: 20,
+              totalPages: 4,
+              colorPages: 4,
+              blackAndWhitePages: 0,
+            }),
+          };
+        }
+        if (url === "/api/counter-queue") {
+          return { ok: true, json: async () => structuredClone(queueData) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            isPaired: true,
+            isConnected: true,
+            printers: [],
+            activeDispatches: [],
+            stats: { jobsProcessed: 0, jobsSubmitted: 0, jobsFailed: 0, totalPagesSubmitted: 0 },
+            recentLogs: [],
+          }),
+        };
+      },
+      setInterval: () => 0,
+      setTimeout: () => 0,
+      clearTimeout: () => undefined,
+      window: {},
+    });
+
+    new vm.Script(script!).runInContext(context);
+    await vm.runInContext("refreshCounterQueue()", context);
+    const listHtml = elements.get("counterQueueList")?.innerHTML as string;
+    expect(listHtml).toContain("openEditConfigModal(&apos;order-edit-1&apos;)");
+
+    await vm.runInContext("openEditConfigModal('order-edit-1')", context);
+    await vm.runInContext("updateEditConfigDocField(0, 0, 'colorMode', 'color')", context);
+    await vm.runInContext("updateEditConfigDocField(0, 0, 'copies', '2')", context);
+    await vm.runInContext("submitEditConfig()", context);
+
+    expect(editCalls).toHaveLength(1);
+    expect(editCalls[0]).toMatchObject({
+      orderId: "order-edit-1",
+      previewOnly: false,
+      documents: [
+        {
+          documentId: "doc-edit-1",
+          ranges: [
+            {
+              startPage: 1,
+              endPage: 2,
+              colorMode: "color",
+              paperSize: "a4",
+              sideMode: "single_sided",
+              copies: 2,
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("resolves the actual OS-assigned bound port when AgentWebServer starts with port 0", async () => {
+    const server = new AgentWebServer(0);
+    try {
+      const boundPort = await server.start();
+      expect(boundPort).toBeGreaterThan(0);
+    } finally {
+      server.stop();
+    }
+  });
 });

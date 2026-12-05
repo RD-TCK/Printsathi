@@ -228,7 +228,9 @@ export async function POST(request: Request) {
         .select("id, document_id, shop_id, total_pages, total_amount, currency, print_attempts, max_attempts, duplex_step, duplex_printer_name")
         .eq("order_id", order.id)
         .eq("shop_id", shopId)
-        .eq("status", "queued");
+        .eq("status", "queued")
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true });
 
       if (isEvenStep) {
         jobsQuery = jobsQuery.eq("duplex_step", "even");

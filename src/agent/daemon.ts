@@ -94,6 +94,7 @@ export class AgentDaemon {
     { orderId: string; jobId: string; printerName: string; reservedAt: number }
   > = new Map();
   private orderToReservedPrinter: Map<string, string> = new Map();
+  private orderPoolPrinters: Map<string, { mono?: string; color?: string }> = new Map();
 
   private discoveryTimer: NodeJS.Timeout | null = null;
   private discovering = false;
@@ -302,6 +303,7 @@ export class AgentDaemon {
   stop(): void {
     this.isRunning = false;
     this.forcedOrderIds.clear();
+    this.orderPoolPrinters.clear();
     this.activePrinterRefCounts.clear();
     this.activePrintingPrinters.clear();
     this.wakePrinterReleaseWaiters();
@@ -430,6 +432,7 @@ export class AgentDaemon {
     this.wakePrinterReleaseWaiters();
     this.reservedDuplexPrinters.clear();
     this.orderToReservedPrinter.clear();
+    this.orderPoolPrinters.clear();
 
     if (this.pollTimeout) {
       clearTimeout(this.pollTimeout);
@@ -878,6 +881,41 @@ export class AgentDaemon {
   private getOnlinePhysicalPrinters(): DiscoveredPrinter[] {
     return this.discoveredPrinters.filter(
       (p) => !p.isDisabled && p.status !== "offline" && isPhysicalPrinter(p),
+    );
+  }
+
+  private getOrderPoolPrinter(orderId: string | undefined, isColor: boolean): string | undefined {
+    if (!orderId) return undefined;
+    const entry = this.orderPoolPrinters.get(orderId);
+    return isColor ? entry?.color : entry?.mono;
+  }
+
+  private setOrderPoolPrinter(orderId: string | undefined, isColor: boolean, printerName: string): void {
+    if (!orderId) return;
+    const prev = this.orderPoolPrinters.get(orderId) || {};
+    this.orderPoolPrinters.delete(orderId);
+    this.orderPoolPrinters.set(orderId, {
+      ...prev,
+      ...(isColor ? { color: printerName } : { mono: printerName }),
+    });
+    while (this.orderPoolPrinters.size > 500) {
+      const oldestKey = this.orderPoolPrinters.keys().next().value;
+      if (!oldestKey) break;
+      this.orderPoolPrinters.delete(oldestKey);
+    }
+  }
+
+  private filterPrintersSupportingAllPaperSizes(
+    printers: DiscoveredPrinter[],
+    requiredPaperSizes: string[],
+  ): DiscoveredPrinter[] {
+    if (requiredPaperSizes.length <= 1) return printers;
+    return printers.filter((p) =>
+      requiredPaperSizes.every((reqSize) =>
+        (p.capabilities?.paperSizes || ["a4", "letter"]).some((s) =>
+          s.toLowerCase().includes(reqSize.toLowerCase()),
+        ),
+      ),
     );
   }
 
@@ -1340,6 +1378,31 @@ export class AgentDaemon {
               }> = [];
               const assignedPrinterKeys = new Set<string>();
 
+              // Pre-analyze token-level B&W and Color requirements so ONE printer per channel satisfies ALL docs in the token
+              const bwPaperSet = new Set<string>();
+              let bwNeedsDuplex = false;
+              const colorPaperSet = new Set<string>();
+              let colorNeedsDuplex = false;
+              for (const bJob of batchJobs) {
+                const cfgs = bJob.pagesConfig?.length
+                  ? bJob.pagesConfig
+                  : [{ startPage: 1, endPage: bJob.document.pageCount || 1, colorMode: "black_and_white" as const, paperSize: "a4" as const }];
+                const bIsColor = cfgs.some((c) => c.colorMode === "color");
+                const bDuplex = cfgs.some((c) => c.sideMode === "double_sided") && hasHardwareDuplexInShop && !isDuplexEvenStep;
+                for (const c of cfgs) {
+                  const ps = (c.paperSize || "a4").toLowerCase();
+                  if (bIsColor) {
+                    colorPaperSet.add(ps);
+                    if (bDuplex) colorNeedsDuplex = true;
+                  } else {
+                    bwPaperSet.add(ps);
+                    if (bDuplex) bwNeedsDuplex = true;
+                  }
+                }
+              }
+              const bwPaperSizes = Array.from(bwPaperSet);
+              const colorPaperSizes = Array.from(colorPaperSet);
+
               for (const bJob of batchJobs) {
                 const bJobConfigs = bJob.pagesConfig?.length
                   ? bJob.pagesConfig
@@ -1353,35 +1416,28 @@ export class AgentDaemon {
                     ];
 
                 const isColor = bJobConfigs.some((c) => c.colorMode === "color");
-                const bJobDoubleSided = bJobConfigs.some((c) => c.sideMode === "double_sided");
-                const reqPaper = bJobConfigs[0]?.paperSize || "a4";
-                const reqDuplex = bJobDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep;
+                const channelPaperSizes = isColor ? colorPaperSizes : bwPaperSizes;
+                const reqPaper = bJobConfigs[0]?.paperSize || channelPaperSizes[0] || "a4";
+                const reqDuplex = isColor ? colorNeedsDuplex : bwNeedsDuplex;
 
-                // Reuse this order's already-selected pool printer so multi-file customer batches stay together cleanly,
-                // as long as that printer supports color, paper size & duplex requirements.
+                // Strictly bind all same-color docs of this Token to ONE printer (either poolSticky or persisted orderPoolPrinters)
                 const stickyCandidate = isColor ? poolSticky.color : poolSticky.mono;
-                const stickySupportsPaper =
-                  !stickyCandidate ||
-                  !reqPaper ||
-                  Boolean(
-                    stickyCandidate.capabilities?.paperSizes?.some((s: string) =>
-                      s.toLowerCase().includes(reqPaper.toLowerCase()),
-                    ),
-                  );
-                const stickySupportsDuplex = !reqDuplex || Boolean(stickyCandidate?.capabilities?.duplexSupport);
+                const persistedLockedName = !isDuplexEvenStep ? this.getOrderPoolPrinter(job.orderId, isColor) : undefined;
+                const effectiveRequiredPrinter = isDuplexEvenStep
+                  ? reservedPrinterForJob
+                  : persistedLockedName || null;
 
-                let printer: DiscoveredPrinter | null =
-                  stickyCandidate && stickySupportsPaper && stickySupportsDuplex && !isDuplexEvenStep
-                    ? stickyCandidate
-                    : null;
+                let printer: DiscoveredPrinter | null = stickyCandidate;
 
                 const preferredName = this.getMatchingPreferredPrinter(isColor, bJob.defaultPrinter);
+                const candidatePool = this.filterPrintersSupportingAllPaperSizes(this.discoveredPrinters, channelPaperSizes);
+
                 if (!printer) {
-                  printer = findBestPrinterForJob(this.discoveredPrinters, {
+                  printer = findBestPrinterForJob(candidatePool, {
                     colorMode: isColor ? "color" : "black_and_white",
                     paperSize: reqPaper,
                     preferredName,
-                    requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
+                    requiredPrinterName: effectiveRequiredPrinter,
                     requiresDuplex: reqDuplex,
                     busyPrinters: lockBusy,
                     allowColorFallbackForMono: false,
@@ -1391,15 +1447,21 @@ export class AgentDaemon {
                     lastUsedOrder: this.printerLastUsedOrder,
                     loadBalancePools: true,
                   });
+
+                  // If a locked printer was matched while busy on another order, wait for that exact printer rather than splitting/failing
+                  if (printer && effectiveRequiredPrinter && lockBusy.has(printer.name.toLowerCase())) {
+                    needsWaitForBusyPrinter = true;
+                    printer = null;
+                  }
                 }
 
-                // If no idle printer matched, check if a compatible online printer exists that is merely busy printing another order.
-                if (!printer) {
-                  const busyCompatible = findBestPrinterForJob(this.discoveredPrinters, {
+                // If no idle printer matched and not locked onto an offline printer, check if a compatible printer is merely busy.
+                if (!printer && !needsWaitForBusyPrinter) {
+                  const busyCompatible = findBestPrinterForJob(candidatePool, {
                     colorMode: isColor ? "color" : "black_and_white",
                     paperSize: reqPaper,
                     preferredName,
-                    requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
+                    requiredPrinterName: effectiveRequiredPrinter,
                     requiresDuplex: reqDuplex,
                     busyPrinters: reservedBusy,
                     allowColorFallbackForMono: false,
@@ -1429,6 +1491,13 @@ export class AgentDaemon {
 
               if (needsWaitForBusyPrinter && this.isRunning && Date.now() < waitDeadline) {
                 return null;
+              }
+
+              // Persist strict per-token channel affinity once routing succeeds
+              for (const item of candidateRouted) {
+                if (item.printer && Boolean(item.printer.capabilities?.colorSupport) === item.requiresColor) {
+                  this.setOrderPoolPrinter(job.orderId, item.requiresColor, item.printer.name);
+                }
               }
 
               for (const pName of assignedPrinterKeys) {
@@ -1521,27 +1590,48 @@ export class AgentDaemon {
               }
 
               try {
-                // Bound parallel document downloads to 2 concurrent streams so uncached multi-file batches finish quickly without saturating i3 RAM/network
+                // Bound parallel document downloads to 2 concurrent streams while preserving exact upload order and isolating any single bad file
                 const maxDlConcurrency = Math.min(2, printerJobs.length);
-                const resolvedSlots: Array<{ sourcePath: string; job: ClaimedJob; isLocalCacheHit: boolean }> = new Array(
-                  printerJobs.length,
-                );
+                const resolvedSlots: Array<{ sourcePath: string; job: ClaimedJob; isLocalCacheHit: boolean } | null> =
+                  new Array(printerJobs.length).fill(null);
+                const downloadFailures: Array<{ job: ClaimedJob; reason: string }> = [];
                 let nextDlIdx = 0;
                 await Promise.all(
                   Array.from({ length: maxDlConcurrency }, async () => {
                     while (nextDlIdx < printerJobs.length) {
                       const idx = nextDlIdx++;
                       const pJob = printerJobs[idx];
-                      const resolved = await this.resolveJobDocumentPath(pJob);
-                      resolvedSlots[idx] = {
-                        sourcePath: resolved.filePath,
-                        job: pJob,
-                        isLocalCacheHit: resolved.isLocalCacheHit,
-                      };
+                      try {
+                        const resolved = await this.resolveJobDocumentPath(pJob);
+                        resolvedSlots[idx] = {
+                          sourcePath: resolved.filePath,
+                          job: pJob,
+                          isLocalCacheHit: resolved.isLocalCacheHit,
+                        };
+                      } catch (dlErr) {
+                        const reason = dlErr instanceof Error ? dlErr.message : "Download failed";
+                        logger.error(
+                          `File #${idx + 1} ("${pJob.document?.originalFilename || pJob.id}") download failed; isolating so remaining files print in sequence: ${reason}`,
+                        );
+                        downloadFailures.push({ job: pJob, reason });
+                        resolvedSlots[idx] = null;
+                      }
                     }
                   }),
                 );
-                resolvedItems.push(...resolvedSlots);
+                for (const dlFail of downloadFailures) {
+                  this.processedJobIds.delete(`${dlFail.job.id}:${dlFail.job.duplexStep || "standard"}`);
+                  this.updateJobPrinterStatus(dlFail.job.id, "failed");
+                  await this.client.reportFailure(dlFail.job.id, dlFail.reason.slice(0, 500), true);
+                  this.stats.jobsFailed += 1;
+                }
+                for (const slot of resolvedSlots) {
+                  if (slot) resolvedItems.push(slot);
+                }
+                if (resolvedItems.length === 0) {
+                  return false;
+                }
+                const activeJobs = resolvedItems.map((item) => item.job);
 
                 // Resolve manual duplex state BEFORE reportSubmit & reserve printer so crash recovery & step-2 match cleanly
                 for (const rItem of resolvedItems) {
@@ -1564,14 +1654,14 @@ export class AgentDaemon {
                 }
 
                 await Promise.all(
-                  printerJobs.map((pJob) => {
+                  activeJobs.map((pJob) => {
                     return this.client.reportSubmit(pJob.id, targetPrinterName, pJob.duplexStep);
                   }),
                 );
 
                 batchSubmissionStarted = true;
                 const shouldIncludeSeparator = this.config.enableSeparatorPage !== false;
-                const needsManualDuplexIndividually = printerJobs.some(
+                const needsManualDuplexIndividually = activeJobs.some(
                   (pJob) =>
                     pJob.duplexStep === "even" ||
                     pJob.duplexStep === "odd" ||
@@ -1580,6 +1670,7 @@ export class AgentDaemon {
                 );
 
                 let batchPagesSubmitted = 0;
+                const batchFailedErrors = new Map<string, string>();
                 if (needsManualDuplexIndividually) {
                   for (let idx = 0; idx < resolvedItems.length; idx++) {
                     const rItem = resolvedItems[idx];
@@ -1588,7 +1679,8 @@ export class AgentDaemon {
                       discoveredPrinter: targetPrinter,
                     });
                     if (!singleRes.success) {
-                      throw new Error(singleRes.errorMessage || "Print submission failed.");
+                      batchFailedErrors.set(rItem.job.id, singleRes.errorMessage || "Print submission failed.");
+                      continue;
                     }
                     if (rItem.job.duplexStep === "even") {
                       this.reservedDuplexPrinters.delete(pKey);
@@ -1598,7 +1690,7 @@ export class AgentDaemon {
                     batchPagesSubmitted += singleRes.pagesSubmitted;
                   }
                 } else {
-                  // Partition printer batch by (paperSize, sideMode) so mixed A4/A3 or 1-sided/2-sided jobs never share incompatible settings
+                  // Partition printer batch by (paperSize, sideMode) while strictly preserving exact sequential order
                   const subBatches: Array<{ key: string; items: typeof resolvedItems }> = [];
                   for (const rItem of resolvedItems) {
                     const firstCfg = rItem.job.pagesConfig?.[0];
@@ -1630,17 +1722,30 @@ export class AgentDaemon {
                         },
                       );
 
+                      for (const failedItem of batchResult.failedItems || []) {
+                        batchFailedErrors.set(failedItem.jobId, failedItem.errorMessage);
+                      }
                       if (!batchResult.success) {
-                        throw new Error(batchResult.errorMessage || "Print submission failed.");
+                        const fallbackMsg = batchResult.errorMessage || "Print submission failed.";
+                        for (const cItem of chunk) {
+                          if (!batchFailedErrors.has(cItem.job.id)) {
+                            batchFailedErrors.set(cItem.job.id, fallbackMsg);
+                          }
+                        }
+                        continue;
                       }
                       batchPagesSubmitted += batchResult.pagesSubmitted;
                     }
                   }
                 }
 
-                if (process.platform === "win32" || os.platform() === "win32") {
+                if (batchFailedErrors.size === activeJobs.length && batchPagesSubmitted === 0) {
+                  throw new Error(batchFailedErrors.values().next().value || "Print submission failed.");
+                }
+
+                if (batchPagesSubmitted > 0 && (process.platform === "win32" || os.platform() === "win32")) {
                   logger.info(
-                    `Continuous print (${printerJobs.length} docs) spooled to "${targetPrinterName}". Waiting for spooler acceptance...`,
+                    `Continuous print (${activeJobs.length - batchFailedErrors.size} docs) spooled to "${targetPrinterName}". Waiting for spooler acceptance...`,
                   );
                   const spoolWait = await waitForPhysicalPrintCompletion(targetPrinterName, 25000).catch(() => ({
                     completed: false,
@@ -1651,7 +1756,14 @@ export class AgentDaemon {
                   }
                 }
 
-                for (const pJob of printerJobs) {
+                for (const pJob of activeJobs) {
+                  const isolatedErr = batchFailedErrors.get(pJob.id);
+                  if (isolatedErr) {
+                    this.updateJobPrinterStatus(pJob.id, "failed");
+                    await this.client.reportFailure(pJob.id, isolatedErr.slice(0, 500), false);
+                    this.stats.jobsFailed += 1;
+                    continue;
+                  }
                   if (pJob.duplexStep === "odd") continue;
                   try {
                     await this.client.reportComplete(pJob.id);
@@ -1669,26 +1781,29 @@ export class AgentDaemon {
                   }
                 }
 
-                this.stats.jobsSubmitted += printerJobs.length;
+                const succeededCount = activeJobs.length - batchFailedErrors.size;
+                this.stats.jobsSubmitted += succeededCount;
                 this.stats.totalPagesSubmitted += batchPagesSubmitted;
-                if (heldJobs.length === 0) {
+                if (heldJobs.length === 0 && downloadFailures.length === 0 && batchFailedErrors.size === 0) {
                   this.forcedOrderIds.delete(job.orderId);
                 }
                 logger.info(
-                  `✅ Order #${job.orderId.slice(0, 8)}: ${printerJobs.length} document(s) (${batchPagesSubmitted} pages) physically spooled to "${targetPrinterName}".`,
+                  `✅ Order #${job.orderId.slice(0, 8)}: ${succeededCount} document(s) (${batchPagesSubmitted} pages) physically spooled to "${targetPrinterName}".`,
                 );
-                return true;
+                return succeededCount > 0;
               } catch (batchErr) {
                 const errorMsg = batchErr instanceof Error ? batchErr.message : "Print execution error";
                 logger.error(`Print failed for Order #${job.orderId.slice(0, 8)} on "${targetPrinterName}": ${errorMsg}`);
-                for (const pJob of printerJobs) {
+                const remainingOnError =
+                  resolvedItems.length > 0 ? resolvedItems.map((r) => r.job) : printerJobs;
+                for (const pJob of remainingOnError) {
                   if (!batchSubmissionStarted) {
                     this.processedJobIds.delete(`${pJob.id}:${pJob.duplexStep || "standard"}`);
                   }
                   this.updateJobPrinterStatus(pJob.id, "failed");
                   await this.client.reportFailure(pJob.id, errorMsg.slice(0, 500), !batchSubmissionStarted);
                 }
-                this.stats.jobsFailed += printerJobs.length;
+                this.stats.jobsFailed += remainingOnError.length;
                 return false;
               } finally {
                 if (!releasedGroupPrinter) {
@@ -1738,32 +1853,65 @@ export class AgentDaemon {
           }
           const lockBusy = new Set([...this.activePrintingPrinters, ...reservedBusy]);
           const assignedInJob = new Set<string>();
+          const localSingleSticky: { mono: DiscoveredPrinter | null; color: DiscoveredPrinter | null } = {
+            mono: null,
+            color: null,
+          };
+          const singleBwPaperSet = new Set<string>();
+          const singleColorPaperSet = new Set<string>();
+          for (const ranges of groups) {
+            const gColor = ranges[0].colorMode === "color";
+            for (const rng of ranges) {
+              const ps = (rng.paperSize || "a4").toLowerCase();
+              if (gColor) singleColorPaperSet.add(ps);
+              else singleBwPaperSet.add(ps);
+            }
+          }
+          const singleBwPapers = Array.from(singleBwPaperSet);
+          const singleColorPapers = Array.from(singleColorPaperSet);
 
           const mapped = groups.map((ranges) => {
             const thisRangeRequiresColor = ranges[0].colorMode === "color";
             const preferredName = this.getMatchingPreferredPrinter(thisRangeRequiresColor, job.defaultPrinter);
+            const channelPapers = thisRangeRequiresColor ? singleColorPapers : singleBwPapers;
+            const channelPool = this.filterPrintersSupportingAllPaperSizes(this.discoveredPrinters, channelPapers);
+            const stickyInJob = thisRangeRequiresColor ? localSingleSticky.color : localSingleSticky.mono;
+            const persistedLockedName = !isDuplexEvenStep
+              ? this.getOrderPoolPrinter(job.orderId, thisRangeRequiresColor)
+              : undefined;
+            const effectiveRequiredPrinter = isDuplexEvenStep
+              ? reservedPrinterForJob
+              : persistedLockedName || null;
 
-            let printer = findBestPrinterForJob(this.discoveredPrinters, {
-              colorMode: thisRangeRequiresColor ? "color" : "black_and_white",
-              paperSize: ranges[0].paperSize,
-              preferredName,
-              requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
-              requiresDuplex: isDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep,
-              busyPrinters: lockBusy,
-              allowColorFallbackForMono: false,
-              allowMonoFallbackForColor,
-              allowOffline: false,
-              queueCounts,
-              lastUsedOrder: this.printerLastUsedOrder,
-              loadBalancePools: true,
-            });
-
+            let printer: DiscoveredPrinter | null = stickyInJob;
             if (!printer) {
-              const busyCompatible = findBestPrinterForJob(this.discoveredPrinters, {
+              printer = findBestPrinterForJob(channelPool, {
                 colorMode: thisRangeRequiresColor ? "color" : "black_and_white",
                 paperSize: ranges[0].paperSize,
                 preferredName,
-                requiredPrinterName: isDuplexEvenStep ? reservedPrinterForJob : null,
+                requiredPrinterName: effectiveRequiredPrinter,
+                requiresDuplex: isDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep,
+                busyPrinters: lockBusy,
+                allowColorFallbackForMono: false,
+                allowMonoFallbackForColor,
+                allowOffline: false,
+                queueCounts,
+                lastUsedOrder: this.printerLastUsedOrder,
+                loadBalancePools: true,
+              });
+
+              if (printer && effectiveRequiredPrinter && lockBusy.has(printer.name.toLowerCase())) {
+                needsWaitForBusyPrinter = true;
+                printer = null;
+              }
+            }
+
+            if (!printer && !needsWaitForBusyPrinter) {
+              const busyCompatible = findBestPrinterForJob(channelPool, {
+                colorMode: thisRangeRequiresColor ? "color" : "black_and_white",
+                paperSize: ranges[0].paperSize,
+                preferredName,
+                requiredPrinterName: effectiveRequiredPrinter,
                 requiresDuplex: isDoubleSided && hasHardwareDuplexInShop && !isDuplexEvenStep,
                 busyPrinters: reservedBusy,
                 allowColorFallbackForMono: false,
@@ -1782,6 +1930,8 @@ export class AgentDaemon {
 
             if (printer) {
               assignedInJob.add(printer.name);
+              if (printer.capabilities?.colorSupport && !localSingleSticky.color) localSingleSticky.color = printer;
+              if (!printer.capabilities?.colorSupport && !localSingleSticky.mono) localSingleSticky.mono = printer;
             }
 
             return { ranges, printer };
@@ -1789,6 +1939,15 @@ export class AgentDaemon {
 
           if (needsWaitForBusyPrinter && this.isRunning && Date.now() < singleWaitDeadline) {
             return null;
+          }
+
+          for (const part of mapped) {
+            if (part.printer) {
+              const pIsColor = part.ranges[0]?.colorMode === "color";
+              if (Boolean(part.printer.capabilities?.colorSupport) === pIsColor) {
+                this.setOrderPoolPrinter(job.orderId, pIsColor, part.printer.name);
+              }
+            }
           }
 
           for (const pName of assignedInJob) {
@@ -2635,6 +2794,7 @@ export class AgentDaemon {
   async cancelCounterOrder(orderId: string) {
     this.clearProcessedJob(orderId);
     this.forcedOrderIds.delete(orderId);
+    this.orderPoolPrinters.delete(orderId);
     const reservedName = this.orderToReservedPrinter.get(orderId);
     if (reservedName) {
       this.reservedDuplexPrinters.delete(reservedName);
@@ -2647,6 +2807,19 @@ export class AgentDaemon {
     this.clearProcessedJob(orderId);
     this.forcedOrderIds.delete(orderId);
     return await this.client.completeCounterOrder(orderId);
+  }
+
+  async editCounterOrder(payload: Parameters<AgentApiClient["editCounterOrder"]>[0]) {
+    const result = await this.client.editCounterOrder(payload);
+    if (!payload.previewOnly) {
+      this.orderPoolPrinters.delete(payload.orderId);
+      this.clearProcessedJob(payload.orderId);
+      for (const oldJobId of result.replacedJobIds || []) {
+        this.clearProcessedJob(oldJobId);
+      }
+      this.scheduleNextPoll(0);
+    }
+    return result;
   }
 
   async precacheOrder(_orderId?: string): Promise<boolean> {

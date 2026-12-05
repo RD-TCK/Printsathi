@@ -15,6 +15,8 @@ import {
   Trash2,
   FileText,
   AlertTriangle,
+  Pencil,
+  Plus,
 } from "lucide-react";
 
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -26,6 +28,7 @@ type QueueItem = {
   id: string;
   publicId: string;
   tokenNumber: number | null;
+  paymentMode?: "counter" | "online";
   status: string;
   totalAmount: number;
   totalPages: number;
@@ -49,9 +52,48 @@ type QueueItem = {
     id: string;
     documentId?: string;
     status: string;
+    failureReason?: string | null;
     totalPages: number;
     duplexStep?: string;
     printerName?: string | null;
+    pages?: Array<{
+      startPage: number;
+      endPage: number;
+      copies: number;
+      sideMode: "single_sided" | "double_sided";
+      colorMode: "black_and_white" | "color";
+      paperSize: "a4" | "a3" | "letter" | "legal";
+    }>;
+  }>;
+};
+
+type EditableRange = {
+  startPage: number;
+  endPage: number;
+  colorMode: "black_and_white" | "color";
+  paperSize: "a4" | "a3" | "letter" | "legal";
+  sideMode: "single_sided" | "double_sided";
+  copies: number;
+};
+
+type EditConfigState = {
+  orderId: string;
+  tokenLabel: string;
+  saving: boolean;
+  previewLoading: boolean;
+  error: string | null;
+  preview: {
+    totalAmount: number;
+    totalPages: number;
+    colorPages: number;
+    blackAndWhitePages: number;
+  };
+  docs: Array<{
+    documentId: string;
+    filename: string;
+    pageCount: number;
+    locked: boolean;
+    ranges: EditableRange[];
   }>;
 };
 
@@ -63,6 +105,8 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
   const [dismissedPopups, setDismissedPopups] = useState<Set<string>>(new Set());
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: "success" | "error" } | null>(null);
   const [selectedTokenItem, setSelectedTokenItem] = useState<QueueItem | null>(null);
+  const [editConfigState, setEditConfigState] = useState<EditConfigState | null>(null);
+  const editPreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Audio chime notification for new requests
   const prevCountRef = useRef<number>(0);
@@ -70,6 +114,7 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
   // Helper to determine whether a queue item has expired
   const isItemExpired = useCallback((item: QueueItem): boolean => {
     if (
+      item.paymentMode === "online" ||
       item.status === "paid" ||
       item.status === "completed" ||
       item.status === "cancelled" ||
@@ -96,8 +141,10 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
       const data = await res.json();
       const items: QueueItem[] = data.queue || [];
 
-      // Check if a new active request arrived
-      const activePending = items.filter((i) => i.status === "awaiting_payment" && !isItemExpired(i));
+      // Check if a new active counter request arrived
+      const activePending = items.filter(
+        (i) => (!i.paymentMode || i.paymentMode === "counter") && i.status === "awaiting_payment" && !isItemExpired(i),
+      );
       if (activePending.length > prevCountRef.current && prevCountRef.current > 0) {
         try {
           const ctx = new (
@@ -307,6 +354,182 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
   const handleDismissPopup = (orderId: string) => {
     setDismissedPopups((prev) => new Set([...prev, orderId]));
   };
+
+  const canEditCounterConfig = useCallback(
+    (item: QueueItem): boolean => {
+      if (item.paymentMode && item.paymentMode !== "counter") return false;
+      if (!item.documents.length || isItemExpired(item) || item.status === "cancelled" || item.status === "completed") {
+        return false;
+      }
+      const allCompleted = item.jobs.length > 0 && item.jobs.every((j) => j.status === "completed");
+      if (allCompleted) return false;
+      const busyOrOddDone = item.jobs.some(
+        (j) =>
+          ["claimed", "printing", "print_submitted"].includes(j.status) ||
+          j.duplexStep === "odd_printed" ||
+          j.duplexStep === "even",
+      );
+      if (busyOrOddDone) return false;
+      return item.status === "awaiting_payment" || item.jobs.some((j) => j.status === "failed");
+    },
+    [isItemExpired],
+  );
+
+  const runCounterConfigUpdate = useCallback(
+    async (state: EditConfigState, previewOnly: boolean) => {
+      const editableDocs = state.docs
+        .filter((d) => !d.locked)
+        .map((d) => ({
+          documentId: d.documentId,
+          ranges: d.ranges,
+        }));
+      if (editableDocs.length === 0) return;
+
+      try {
+        const res = await fetch("/api/shop/counter-order/configure", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            orderId: state.orderId,
+            previewOnly,
+            documents: editableDocs,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          success?: boolean;
+          error?: string;
+          totalAmount?: number;
+          totalPages?: number;
+          colorPages?: number;
+          blackAndWhitePages?: number;
+        };
+
+        if (!res.ok || !data.success) {
+          setEditConfigState((prev) =>
+            prev && prev.orderId === state.orderId
+              ? {
+                  ...prev,
+                  previewLoading: false,
+                  saving: false,
+                  error: data.error || "Could not update configuration.",
+                }
+              : prev,
+          );
+          return;
+        }
+
+        if (previewOnly) {
+          setEditConfigState((prev) =>
+            prev && prev.orderId === state.orderId
+              ? {
+                  ...prev,
+                  previewLoading: false,
+                  error: null,
+                  preview: {
+                    totalAmount: Number(data.totalAmount ?? prev.preview.totalAmount),
+                    totalPages: Number(data.totalPages ?? prev.preview.totalPages),
+                    colorPages: Number(data.colorPages ?? prev.preview.colorPages),
+                    blackAndWhitePages: Number(data.blackAndWhitePages ?? prev.preview.blackAndWhitePages),
+                  },
+                }
+              : prev,
+          );
+          return;
+        }
+
+        setEditConfigState(null);
+        setStatusMessage({
+          text: `Updated Token ${state.tokenLabel} settings (₹${Number(data.totalAmount ?? state.preview.totalAmount).toFixed(2)}).`,
+          type: "success",
+        });
+        await fetchQueue();
+      } catch (err) {
+        setEditConfigState((prev) =>
+          prev && prev.orderId === state.orderId
+            ? {
+                ...prev,
+                previewLoading: false,
+                saving: false,
+                error: err instanceof Error ? err.message : "Network error updating configuration.",
+              }
+            : prev,
+        );
+      }
+    },
+    [fetchQueue],
+  );
+
+  const openEditConfigModal = useCallback(
+    (item: QueueItem) => {
+      if (!canEditCounterConfig(item)) return;
+      if (editPreviewTimerRef.current) clearTimeout(editPreviewTimerRef.current);
+      setSelectedTokenItem(null);
+      setEditConfigState({
+        orderId: item.id,
+        tokenLabel: `#${item.tokenNumber ?? item.publicId.slice(0, 4)}`,
+        saving: false,
+        previewLoading: false,
+        error: null,
+        preview: {
+          totalAmount: Number(item.totalAmount || 0),
+          totalPages: Number(item.totalPages || 0),
+          colorPages: Number(item.colorPages || 0),
+          blackAndWhitePages: Number(item.blackAndWhitePages || 0),
+        },
+        docs: item.documents.map((doc, idx) => {
+          const matchedJob = item.jobs.find((j) => j.documentId === doc.id) || item.jobs[idx] || null;
+          const pageCount = Math.max(1, doc.pageCount || 1);
+          const locked = Boolean(matchedJob && matchedJob.status === "completed");
+          const rawPages =
+            matchedJob && Array.isArray(matchedJob.pages) && matchedJob.pages.length > 0
+              ? matchedJob.pages
+              : [
+                  {
+                    startPage: 1,
+                    endPage: pageCount,
+                    colorMode:
+                      item.colorPages > 0 && item.blackAndWhitePages === 0
+                        ? ("color" as const)
+                        : ("black_and_white" as const),
+                    paperSize: "a4" as const,
+                    sideMode: item.sideMode === "double_sided" ? ("double_sided" as const) : ("single_sided" as const),
+                    copies: 1,
+                  },
+                ];
+          return {
+            documentId: doc.id,
+            filename: doc.filename,
+            pageCount,
+            locked,
+            ranges: rawPages.map((pg) => {
+              const s = Math.max(1, Math.min(pageCount, Number(pg.startPage || 1)));
+              const e = Math.max(s, Math.min(pageCount, Number(pg.endPage || pageCount)));
+              return {
+                startPage: s,
+                endPage: e,
+                colorMode: pg.colorMode === "color" ? "color" : "black_and_white",
+                paperSize:
+                  pg.paperSize === "a3" || pg.paperSize === "letter" || pg.paperSize === "legal" ? pg.paperSize : "a4",
+                sideMode: pg.sideMode === "double_sided" ? "double_sided" : "single_sided",
+                copies: Math.max(1, Math.min(100, Number(pg.copies || 1))),
+              };
+            }),
+          };
+        }),
+      });
+    },
+    [canEditCounterConfig],
+  );
+
+  const schedulePreviewForState = useCallback(
+    (nextState: EditConfigState) => {
+      if (editPreviewTimerRef.current) clearTimeout(editPreviewTimerRef.current);
+      editPreviewTimerRef.current = setTimeout(() => {
+        void runCounterConfigUpdate(nextState, true);
+      }, 220);
+    },
+    [runCounterConfigUpdate],
+  );
 
   // Filter active pending orders that need immediate attention and are not dismissed
   const activePendingOrders = queue.filter(
@@ -684,6 +907,12 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
                               Token #{item.tokenNumber ?? item.publicId.slice(0, 8)}
                             </button>
 
+                            {item.paymentMode === "online" ? (
+                              <span className="inline-flex items-center rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] font-black uppercase tracking-wider text-emerald-800">
+                                Paid Online
+                              </span>
+                            ) : null}
+
                             {(() => {
                               const pNames = Array.from(
                                 new Set(item.jobs.map((j) => j.printerName).filter((n): n is string => Boolean(n))),
@@ -852,6 +1081,18 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
                               </button>
                             )}
 
+                            {canEditCounterConfig(item) ? (
+                              <button
+                                type="button"
+                                className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 border border-slate-300 shadow-[0_2px_0_0_#cbd5e1] hover:bg-slate-50 active:translate-y-[1px] active:shadow-none transition-all cursor-pointer select-none"
+                                onClick={() => openEditConfigModal(item)}
+                                title="Edit document print settings (Color/B&W, Sides, Copies, Paper Size)"
+                              >
+                                <Pencil className="size-3 text-slate-600" />
+                                <span>Edit Config</span>
+                              </button>
+                            ) : null}
+
                             <button
                               type="button"
                               disabled={actionLoading === item.id}
@@ -915,6 +1156,16 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
                             <span className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-1 text-[11px] font-bold text-blue-800 shadow-2xs">
                               <LoaderCircle className="size-3.5 text-blue-600 animate-spin" /> Dispatching to Printer...
                             </span>
+                            {canEditCounterConfig(item) ? (
+                              <button
+                                type="button"
+                                className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 border border-slate-300 hover:bg-slate-50 transition-all cursor-pointer select-none"
+                                onClick={() => openEditConfigModal(item)}
+                              >
+                                <Pencil className="size-3" />
+                                <span>Edit Config</span>
+                              </button>
+                            ) : null}
                             <button
                               type="button"
                               disabled={actionLoading === `${item.id}-all`}
@@ -1015,13 +1266,24 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
                   {selectedTokenItem.totalPages} pages · ₹{selectedTokenItem.totalAmount.toFixed(2)}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedTokenItem(null)}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                Close
-              </button>
+              <div className="flex items-center gap-2">
+                {canEditCounterConfig(selectedTokenItem) ? (
+                  <button
+                    type="button"
+                    onClick={() => openEditConfigModal(selectedTokenItem)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    <Pencil className="size-3" /> Edit Config
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setSelectedTokenItem(null)}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
             <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
               {(() => {
@@ -1090,6 +1352,282 @@ export function CounterQueueCenter({ shopName }: { shopName: string }) {
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editConfigState && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4"
+          onClick={() => setEditConfigState(null)}
+        >
+          <div
+            className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+              <div className="flex items-center gap-2.5">
+                <Pencil className="size-4 text-emerald-700" />
+                <span className="text-sm font-extrabold text-slate-900">Edit Counter Order Settings</span>
+                <span className="rounded-lg bg-emerald-100 border border-emerald-300 px-2.5 py-0.5 font-mono text-sm font-black text-emerald-900">
+                  Token {editConfigState.tokenLabel}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditConfigState(null)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 max-h-[65vh] overflow-y-auto">
+              {editConfigState.error ? (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-700">
+                  {editConfigState.error}
+                </div>
+              ) : null}
+
+              {editConfigState.docs.map((doc, docIdx) => (
+                <div
+                  key={doc.documentId}
+                  className={cn(
+                    "rounded-xl border p-3.5",
+                    doc.locked ? "border-slate-200 bg-slate-50" : "border-slate-300 bg-white",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-900 break-words">
+                        {docIdx + 1}. {doc.filename}{" "}
+                        <span className="text-xs font-medium text-slate-500">({doc.pageCount} pages)</span>
+                      </p>
+                      {doc.locked ? (
+                        <p className="text-[11px] font-bold text-emerald-700">Already printed — locked</p>
+                      ) : null}
+                    </div>
+                    {!doc.locked ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditConfigState((prev) => {
+                            if (!prev) return prev;
+                            const docs = prev.docs.map((d, i) => {
+                              if (i !== docIdx) return d;
+                              const lastEnd = d.ranges.reduce((m, r) => Math.max(m, r.endPage), 0);
+                              return {
+                                ...d,
+                                ranges: [
+                                  ...d.ranges,
+                                  {
+                                    startPage: Math.min(d.pageCount, lastEnd + 1),
+                                    endPage: d.pageCount,
+                                    colorMode: "black_and_white" as const,
+                                    paperSize: "a4" as const,
+                                    sideMode: "single_sided" as const,
+                                    copies: 1,
+                                  },
+                                ],
+                              };
+                            });
+                            const nextState = { ...prev, docs, previewLoading: true, error: null };
+                            schedulePreviewForState(nextState);
+                            return nextState;
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 shrink-0 cursor-pointer"
+                      >
+                        <Plus className="size-3" /> Split Range
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {!doc.locked && (
+                    <div className="mt-2.5 space-y-2">
+                      {doc.ranges.map((range, rIdx) => {
+                        const patchRange = (patch: Partial<EditableRange>) => {
+                          setEditConfigState((prev) => {
+                            if (!prev) return prev;
+                            const docs = prev.docs.map((d, i) => {
+                              if (i !== docIdx) return d;
+                              return {
+                                ...d,
+                                ranges: d.ranges.map((rg, j) => (j === rIdx ? { ...rg, ...patch } : rg)),
+                              };
+                            });
+                            const nextState = { ...prev, docs, previewLoading: true, error: null };
+                            schedulePreviewForState(nextState);
+                            return nextState;
+                          });
+                        };
+
+                        return (
+                          <div
+                            key={rIdx}
+                            className="grid grid-cols-2 sm:grid-cols-6 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 items-end"
+                          >
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 mb-1">Color</label>
+                              <select
+                                value={range.colorMode}
+                                onChange={(e) =>
+                                  patchRange({ colorMode: e.target.value === "color" ? "color" : "black_and_white" })
+                                }
+                                className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
+                              >
+                                <option value="black_and_white">B&amp;W</option>
+                                <option value="color">Color</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 mb-1">Sides</label>
+                              <select
+                                value={range.sideMode}
+                                onChange={(e) =>
+                                  patchRange({
+                                    sideMode: e.target.value === "double_sided" ? "double_sided" : "single_sided",
+                                  })
+                                }
+                                className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
+                              >
+                                <option value="single_sided">Single</option>
+                                <option value="double_sided">Double</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 mb-1">Paper</label>
+                              <select
+                                value={range.paperSize}
+                                onChange={(e) =>
+                                  patchRange({
+                                    paperSize: e.target.value as EditableRange["paperSize"],
+                                  })
+                                }
+                                className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
+                              >
+                                <option value="a4">A4</option>
+                                <option value="a3">A3</option>
+                                <option value="letter">Letter</option>
+                                <option value="legal">Legal</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 mb-1">From</label>
+                              <input
+                                type="number"
+                                min={1}
+                                max={doc.pageCount}
+                                value={range.startPage}
+                                onChange={(e) => {
+                                  const s = Math.max(1, Math.min(doc.pageCount, parseInt(e.target.value, 10) || 1));
+                                  patchRange({ startPage: s, endPage: Math.max(s, range.endPage) });
+                                }}
+                                className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                                To (/{doc.pageCount})
+                              </label>
+                              <input
+                                type="number"
+                                min={range.startPage}
+                                max={doc.pageCount}
+                                value={range.endPage}
+                                onChange={(e) => {
+                                  const end = Math.max(
+                                    range.startPage,
+                                    Math.min(doc.pageCount, parseInt(e.target.value, 10) || doc.pageCount),
+                                  );
+                                  patchRange({ endPage: end });
+                                }}
+                                className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
+                              />
+                            </div>
+                            <div className="flex items-end gap-1.5">
+                              <div className="flex-1">
+                                <label className="block text-[10px] font-bold text-slate-500 mb-1">Copies</label>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={100}
+                                  value={range.copies}
+                                  onChange={(e) =>
+                                    patchRange({
+                                      copies: Math.max(1, Math.min(100, parseInt(e.target.value, 10) || 1)),
+                                    })
+                                  }
+                                  className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800"
+                                />
+                              </div>
+                              {doc.ranges.length > 1 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditConfigState((prev) => {
+                                      if (!prev) return prev;
+                                      const docs = prev.docs.map((d, i) =>
+                                        i !== docIdx
+                                          ? d
+                                          : { ...d, ranges: d.ranges.filter((_, j) => j !== rIdx) },
+                                      );
+                                      const nextState = { ...prev, docs, previewLoading: true, error: null };
+                                      schedulePreviewForState(nextState);
+                                      return nextState;
+                                    });
+                                  }}
+                                  className="rounded-md border border-rose-200 bg-white px-2 py-1 text-xs font-bold text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                  title="Remove range"
+                                >
+                                  ✕
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
+              <div className="text-xs font-bold text-slate-700">
+                {editConfigState.previewLoading ? (
+                  <span className="text-slate-500">Calculating updated price...</span>
+                ) : (
+                  <span>
+                    New Total:{" "}
+                    <span className="font-mono text-base font-black text-emerald-700">
+                      ₹{editConfigState.preview.totalAmount.toFixed(2)}
+                    </span>{" "}
+                    <span className="text-slate-500 font-medium">
+                      ({editConfigState.preview.totalPages}p: {editConfigState.preview.blackAndWhitePages} B&amp;W,{" "}
+                      {editConfigState.preview.colorPages} Color)
+                    </span>
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" onClick={() => setEditConfigState(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={editConfigState.saving}
+                  onClick={() => {
+                    if (editPreviewTimerRef.current) clearTimeout(editPreviewTimerRef.current);
+                    setEditConfigState((prev) => (prev ? { ...prev, saving: true, error: null } : prev));
+                    void runCounterConfigUpdate(editConfigState, false);
+                  }}
+                >
+                  Save Changes
+                </Button>
               </div>
             </div>
           </div>

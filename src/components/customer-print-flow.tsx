@@ -40,6 +40,7 @@ import {
   Layers,
   Zap,
   RefreshCw,
+  SlidersHorizontal,
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import type { PublicShop, PublicPricingRule } from "@/lib/shops/public-lookup";
@@ -3990,7 +3991,7 @@ function CounterTokenStep({
   onBackToConfigure,
 }: {
   tokenDetails: TokenDetails | null;
-  setTokenDetails?: (details: TokenDetails) => void;
+  setTokenDetails?: (details: TokenDetails | null) => void;
   shop: PublicShop;
   orderId: string;
   accessToken: string | null;
@@ -4189,6 +4190,26 @@ function CounterTokenStep({
         const data = await response.json();
         if (controller.signal.aborted) return;
         setJobStatuses(data.printJobs || []);
+        if (data.order && setTokenDetails && tokenDetails) {
+          const nextAmount = Number(data.order.totalAmount ?? tokenDetails.totalAmount);
+          const nextPages = Number(data.order.totalPages ?? tokenDetails.totalPages);
+          const nextColor = Number(data.order.colorPages ?? tokenDetails.colorPages);
+          const nextBw = Number(data.order.blackAndWhitePages ?? tokenDetails.blackAndWhitePages);
+          if (
+            nextAmount !== tokenDetails.totalAmount ||
+            nextPages !== tokenDetails.totalPages ||
+            nextColor !== tokenDetails.colorPages ||
+            nextBw !== tokenDetails.blackAndWhitePages
+          ) {
+            setTokenDetails({
+              ...tokenDetails,
+              totalAmount: nextAmount,
+              totalPages: nextPages,
+              colorPages: nextColor,
+              blackAndWhitePages: nextBw,
+            });
+          }
+        }
         if (data.payment?.isVerified || data.order?.status === "paid") {
           setOrderStatus("paid");
         } else if (data.order?.status) {
@@ -4211,7 +4232,7 @@ function CounterTokenStep({
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [tokenDetails, orderId, accessToken]);
+  }, [tokenDetails, setTokenDetails, orderId, accessToken]);
 
   const minutes = Math.floor(remainingSeconds / 60);
   const seconds = remainingSeconds % 60;
@@ -4469,6 +4490,27 @@ function CounterTokenStep({
           <FileText className="size-3.5 text-emerald-600" />
           <span>GST Receipt</span>
         </button>
+        {orderStatus === "awaiting_payment" &&
+        !isExpired &&
+        !isCompleted &&
+        !isCancelled &&
+        !isPrinting &&
+        documents.length > 0 &&
+        accessToken &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId) &&
+        onBackToConfigure ? (
+          <button
+            type="button"
+            onClick={() => {
+              setTokenDetails?.(null);
+              onBackToConfigure();
+            }}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-bold text-amber-900 shadow-xs hover:bg-amber-100 transition cursor-pointer"
+          >
+            <SlidersHorizontal className="size-3.5" />
+            <span>Edit Settings</span>
+          </button>
+        ) : null}
         {/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId) && accessToken ? (
           <ReprintOrderButton orderId={orderId} publicOrderId={tokenDetails.publicOrderId} accessToken={accessToken} />
         ) : null}
@@ -4566,6 +4608,7 @@ function PaymentStep({
   const [verifiedDetails, setVerifiedDetails] = useState<{
     paymentId?: string;
     publicOrderId?: string;
+    tokenNumber?: number | null;
     amount?: number;
     currency?: string;
   } | null>(null);
@@ -4587,7 +4630,11 @@ function PaymentStep({
         if (data.payment?.isVerified) {
           setPaymentStatus("verified");
           setErrorMessage(null);
-          setVerifiedDetails({ publicOrderId: data.order.publicId, paymentId: data.payment.providerPaymentId });
+          setVerifiedDetails((prev) => ({
+            publicOrderId: data.order.publicId,
+            tokenNumber: data.order.tokenNumber ?? prev?.tokenNumber ?? null,
+            paymentId: data.payment.providerPaymentId,
+          }));
         }
       } catch {
         /* Poll again without changing confirmed payment state. */
@@ -4628,6 +4675,7 @@ function PaymentStep({
       const createRes = await safeFetchJson<{
         alreadyPaid?: boolean;
         publicOrderId?: string;
+        tokenNumber?: number | null;
         amount?: number;
         amountRupees?: number;
         currency?: string;
@@ -4647,6 +4695,7 @@ function PaymentStep({
           setPaymentStatus("verified");
           setVerifiedDetails({
             publicOrderId: orderData.publicOrderId || orderId.slice(0, 8),
+            tokenNumber: orderData.tokenNumber ?? null,
             amount: estimate.total,
             currency: "INR",
           });
@@ -4659,6 +4708,7 @@ function PaymentStep({
         setPaymentStatus("verified");
         setVerifiedDetails({
           publicOrderId: orderData.publicOrderId || orderId.slice(0, 8),
+          tokenNumber: orderData.tokenNumber ?? null,
           paymentId: orderData.paymentId || `payment_${orderId.slice(0, 8)}`,
           amount: orderData.amountRupees || orderData.amount || estimate.total,
           currency: orderData.currency || "INR",
@@ -4716,6 +4766,7 @@ function PaymentStep({
               error?: string;
               paymentId?: string;
               publicOrderId?: string;
+              tokenNumber?: number | null;
               amount?: number;
               currency?: string;
             }>(verifyRes);
@@ -4728,6 +4779,7 @@ function PaymentStep({
             setVerifiedDetails({
               paymentId: verifyData.paymentId,
               publicOrderId: verifyData.publicOrderId,
+              tokenNumber: verifyData.tokenNumber ?? null,
               amount: verifyData.amount,
               currency: verifyData.currency,
             });
@@ -4788,6 +4840,14 @@ function PaymentStep({
         </p>
 
         <div className="mt-6 divide-y divide-emerald-100 rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm">
+          {verifiedDetails?.tokenNumber ? (
+            <div className="flex items-center justify-between py-2.5 text-xs">
+              <span className="font-bold uppercase tracking-wider text-emerald-800">Pickup Token</span>
+              <span className="rounded-lg bg-emerald-100 border border-emerald-300 px-3 py-1 font-mono text-lg font-black text-emerald-800">
+                #{verifiedDetails.tokenNumber}
+              </span>
+            </div>
+          ) : null}
           <div className="flex items-center justify-between py-2 text-xs">
             <span className="text-muted">Order ID</span>
             <span className="font-mono font-bold text-brand-950">
@@ -4844,6 +4904,7 @@ function PaymentStep({
                 publicOrderId: verifiedDetails?.publicOrderId || orderId.slice(0, 8),
                 shopName: shop.name,
                 paymentMode: "online",
+                tokenNumber: verifiedDetails?.tokenNumber ?? undefined,
                 paymentTxnId: verifiedDetails?.paymentId,
                 paymentStatus: "Verified",
                 totalAmount: estimate.total,

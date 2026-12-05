@@ -167,7 +167,7 @@ export default async function OrderDetailPage({ params }: Props) {
                 <p className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
                   Order #{order.public_id || order.id.slice(0, 8).toUpperCase()}
                 </p>
-                {isCounter && order.token_number ? (
+                {order.token_number ? (
                   <span className="rounded-full bg-emerald-500/20 border border-emerald-400/30 px-2.5 py-0.5 text-xs font-bold text-emerald-300">
                     TOKEN #{order.token_number}
                   </span>
@@ -214,7 +214,7 @@ export default async function OrderDetailPage({ params }: Props) {
               {isVerified
                 ? isCounter
                   ? `Payment collected at counter — Token #${order.token_number ?? ""} verified`
-                  : "Payment verified — your documents have been sent to print"
+                  : `Payment verified${order.token_number ? ` (Token #${order.token_number})` : ""} — your documents have been sent to print`
                 : isFailed
                   ? "Payment was not completed"
                   : isCounter

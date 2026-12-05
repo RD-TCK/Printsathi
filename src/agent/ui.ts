@@ -32,8 +32,11 @@ export class AgentWebServer {
       });
 
       this.server.listen(this.port, "127.0.0.1", () => {
-        logger.info(`Printiva Desktop Agent local dashboard running at http://127.0.0.1:${this.port}`);
-        resolve(this.port);
+        const address = this.server?.address();
+        const boundPort = typeof address === "object" && address ? address.port : this.port;
+        this.port = boundPort;
+        logger.info(`Printiva Desktop Agent local dashboard running at http://127.0.0.1:${boundPort}`);
+        resolve(boundPort);
       });
     });
   }
@@ -327,6 +330,34 @@ export class AgentWebServer {
       } catch (err) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Failed to complete order" }));
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/edit-counter-order" && req.method === "POST") {
+      const body = await this.readJsonBody(req);
+      const orderId = String(body?.orderId || "");
+      const documents = Array.isArray(body?.documents) ? body.documents : null;
+      if (!orderId || !documents || documents.length === 0) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Missing orderId or document configuration." }));
+        return;
+      }
+      try {
+        const data = await agentDaemon.editCounterOrder({
+          orderId,
+          previewOnly: Boolean(body?.previewOnly),
+          documents: documents as Parameters<typeof agentDaemon.editCounterOrder>[0]["documents"],
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(data));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: err instanceof Error ? err.message : "Could not update counter order configuration.",
+          }),
+        );
       }
       return;
     }
@@ -995,7 +1026,7 @@ export class AgentWebServer {
     <div class="card card-hero" id="counterQueueCard">
       <div class="card-header">
         <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-          <span class="card-title" style="font-size:16px;">Counter Print Queue</span>
+          <span class="card-title" style="font-size:16px;">Print &amp; Counter Queue</span>
           <span id="counterQueueBadge" class="badge" style="background:#fef3c7; color:#92400e; border:1px solid #fde68a;">0 waiting</span>
         </div>
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
@@ -1102,6 +1133,26 @@ export class AgentWebServer {
         <button type="button" class="btn-secondary" style="font-size:12px; padding:5px 10px;" onclick="closeTokenDetails()">✕ Close</button>
       </div>
       <div id="tokenDetailsBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Edit Counter Order Config Modal -->
+  <div id="editConfigModal" class="modal-backdrop" onclick="if(event && event.target === this) closeEditConfigModal();" style="display:none;">
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="editConfigModalTitle" style="max-width:680px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; padding:15px 22px; border-bottom:1px solid #e2e8f0; background:#f8fafc;">
+        <div id="editConfigModalTitle" style="font-size:15.5px; font-weight:800; color:#0f172a; display:flex; align-items:center; gap:10px;">
+          Edit Print Config
+        </div>
+        <button type="button" class="btn-secondary" style="font-size:12px; padding:5px 10px;" onclick="closeEditConfigModal()">✕ Close</button>
+      </div>
+      <div id="editConfigBody" class="modal-body" style="max-height:66vh; overflow-y:auto;"></div>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px 22px; border-top:1px solid #e2e8f0; background:#f8fafc; flex-wrap:wrap;">
+        <div id="editConfigPreviewTotal" style="font-size:13px; font-weight:800; color:#065f46;"></div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button type="button" class="btn-secondary" onclick="closeEditConfigModal()">Cancel</button>
+          <button type="button" id="editConfigSaveBtn" class="btn-primary" style="width:auto; padding:8px 16px;" onclick="submitEditConfig()">Save Changes</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1884,6 +1935,303 @@ export class AgentWebServer {
       return names;
     }
 
+    function isOrderConfigEditable(item) {
+      if (!item) return false;
+      if (item.paymentMode && item.paymentMode !== 'counter') return false;
+      var docs = Array.isArray(item.documents) ? item.documents : [];
+      if (docs.length === 0) return false;
+      var jobs = Array.isArray(item.jobs) ? item.jobs : [];
+      var isDone = item.status === 'completed' || (jobs.length > 0 && jobs.every(function(j) { return j.status === 'completed'; }));
+      if (isDone || item.status === 'cancelled' || item.isExpired || item.status === 'expired') return false;
+      if (jobs.some(function(j) { return ['claimed', 'printing', 'print_submitted'].indexOf(j.status) !== -1 || j.duplexStep === 'odd_printed' || j.duplexStep === 'even'; })) return false;
+      if (item.status === 'awaiting_payment') return true;
+      return jobs.some(function(j) { return j.status === 'failed'; });
+    }
+
+    var editConfigState = null;
+    var editConfigPreviewTimer = null;
+
+    function openEditConfigModal(orderId) {
+      if (!orderId) return;
+      var item = cachedCounterQueue.find(function(i) { return i.id === orderId; });
+      if (!item || !isOrderConfigEditable(item)) return;
+      var docs = Array.isArray(item.documents) ? item.documents : [];
+      var jobs = Array.isArray(item.jobs) ? item.jobs : [];
+      editConfigState = {
+        orderId: item.id,
+        tokenLabel: item.tokenNumber ? ('#' + item.tokenNumber) : ('#' + (item.publicId || '').slice(0, 4)),
+        saving: false,
+        previewLoading: false,
+        error: null,
+        preview: {
+          totalAmount: Number(item.totalAmount || 0),
+          totalPages: Number(item.totalPages || 0),
+          colorPages: Number(item.colorPages || 0),
+          blackAndWhitePages: Number(item.blackAndWhitePages || 0),
+        },
+        docs: docs.map(function(doc, idx) {
+          var matchedJob = jobs.find(function(j) { return j.documentId === doc.id; }) || jobs[idx] || null;
+          var pageCount = Math.max(1, Number(doc.pageCount || 1));
+          var isLockedCompleted = Boolean(matchedJob && matchedJob.status === 'completed');
+          var rawPages = matchedJob && Array.isArray(matchedJob.pages) && matchedJob.pages.length > 0
+            ? matchedJob.pages
+            : [{
+                startPage: 1,
+                endPage: pageCount,
+                colorMode: Number(item.colorPages || 0) > 0 && Number(item.blackAndWhitePages || 0) === 0 ? 'color' : 'black_and_white',
+                paperSize: 'a4',
+                sideMode: item.sideMode === 'double_sided' ? 'double_sided' : 'single_sided',
+                copies: 1,
+              }];
+          return {
+            documentId: doc.id,
+            filename: doc.filename || ('Document ' + (idx + 1)),
+            pageCount: pageCount,
+            locked: isLockedCompleted,
+            ranges: rawPages.map(function(pg) {
+              var s = Math.max(1, Math.min(pageCount, Number(pg.startPage || 1)));
+              var e = Math.max(s, Math.min(pageCount, Number(pg.endPage || pageCount)));
+              return {
+                startPage: s,
+                endPage: e,
+                colorMode: pg.colorMode === 'color' ? 'color' : 'black_and_white',
+                paperSize: ['a4', 'a3', 'letter', 'legal'].indexOf(pg.paperSize) !== -1 ? pg.paperSize : 'a4',
+                sideMode: pg.sideMode === 'double_sided' ? 'double_sided' : 'single_sided',
+                copies: Math.max(1, Math.min(100, Number(pg.copies || 1))),
+              };
+            }),
+          };
+        }),
+      };
+      var modal = document.getElementById('editConfigModal');
+      if (modal && modal.style) modal.style.display = 'flex';
+      renderEditConfigModal();
+    }
+
+    function closeEditConfigModal() {
+      if (editConfigPreviewTimer) {
+        clearTimeout(editConfigPreviewTimer);
+        editConfigPreviewTimer = null;
+      }
+      editConfigState = null;
+      var modal = document.getElementById('editConfigModal');
+      if (modal && modal.style) modal.style.display = 'none';
+    }
+
+    function updateEditConfigDocField(docIdx, rIdx, field, rawVal) {
+      if (!editConfigState || !editConfigState.docs[docIdx] || editConfigState.docs[docIdx].locked) return;
+      var doc = editConfigState.docs[docIdx];
+      var range = doc.ranges[rIdx];
+      if (!range) return;
+      if (field === 'startPage') {
+        range.startPage = Math.max(1, Math.min(doc.pageCount, parseInt(rawVal, 10) || 1));
+        if (range.endPage < range.startPage) range.endPage = range.startPage;
+      } else if (field === 'endPage') {
+        range.endPage = Math.max(range.startPage, Math.min(doc.pageCount, parseInt(rawVal, 10) || doc.pageCount));
+      } else if (field === 'copies') {
+        range.copies = Math.max(1, Math.min(100, parseInt(rawVal, 10) || 1));
+      } else if (field === 'colorMode') {
+        range.colorMode = rawVal === 'color' ? 'color' : 'black_and_white';
+      } else if (field === 'sideMode') {
+        range.sideMode = rawVal === 'double_sided' ? 'double_sided' : 'single_sided';
+      } else if (field === 'paperSize') {
+        range.paperSize = ['a4', 'a3', 'letter', 'legal'].indexOf(rawVal) !== -1 ? rawVal : 'a4';
+      }
+      editConfigState.error = null;
+      renderEditConfigModal();
+      scheduleEditConfigPreview();
+    }
+
+    function addEditConfigRange(docIdx) {
+      if (!editConfigState || !editConfigState.docs[docIdx] || editConfigState.docs[docIdx].locked) return;
+      var doc = editConfigState.docs[docIdx];
+      var lastEnd = doc.ranges.reduce(function(m, r) { return Math.max(m, r.endPage); }, 0);
+      var nextStart = Math.min(doc.pageCount, lastEnd + 1);
+      doc.ranges.push({
+        startPage: nextStart,
+        endPage: doc.pageCount,
+        colorMode: 'black_and_white',
+        paperSize: 'a4',
+        sideMode: 'single_sided',
+        copies: 1,
+      });
+      editConfigState.error = null;
+      renderEditConfigModal();
+      scheduleEditConfigPreview();
+    }
+
+    function removeEditConfigRange(docIdx, rIdx) {
+      if (!editConfigState || !editConfigState.docs[docIdx] || editConfigState.docs[docIdx].locked) return;
+      var doc = editConfigState.docs[docIdx];
+      if (doc.ranges.length <= 1) return;
+      doc.ranges.splice(rIdx, 1);
+      editConfigState.error = null;
+      renderEditConfigModal();
+      scheduleEditConfigPreview();
+    }
+
+    function scheduleEditConfigPreview() {
+      if (editConfigPreviewTimer) clearTimeout(editConfigPreviewTimer);
+      editConfigPreviewTimer = setTimeout(function() {
+        void runEditConfigRequest(true);
+      }, 220);
+    }
+
+    async function submitEditConfig() {
+      await runEditConfigRequest(false);
+    }
+
+    async function runEditConfigRequest(previewOnly) {
+      if (!editConfigState) return;
+      var payloadDocs = editConfigState.docs
+        .filter(function(d) { return !d.locked; })
+        .map(function(d) {
+          return {
+            documentId: d.documentId,
+            ranges: d.ranges.map(function(r) {
+              return {
+                startPage: r.startPage,
+                endPage: r.endPage,
+                colorMode: r.colorMode,
+                paperSize: r.paperSize,
+                sideMode: r.sideMode,
+                copies: r.copies,
+              };
+            }),
+          };
+        });
+      if (payloadDocs.length === 0) return;
+
+      if (previewOnly) {
+        editConfigState.previewLoading = true;
+      } else {
+        editConfigState.saving = true;
+        editConfigState.error = null;
+      }
+      renderEditConfigFooter();
+
+      try {
+        var res = await fetch('/api/edit-counter-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            orderId: editConfigState.orderId,
+            previewOnly: previewOnly,
+            documents: payloadDocs,
+          }),
+        });
+        var data = await res.json().catch(function() { return {}; });
+        if (!editConfigState) return;
+        if (!res.ok || !data.success) {
+          editConfigState.error = data.error || 'Could not update configuration.';
+          editConfigState.previewLoading = false;
+          editConfigState.saving = false;
+          renderEditConfigModal();
+          return;
+        }
+        editConfigState.error = null;
+        editConfigState.previewLoading = false;
+        editConfigState.preview = {
+          totalAmount: Number(data.totalAmount || 0),
+          totalPages: Number(data.totalPages || 0),
+          colorPages: Number(data.colorPages || 0),
+          blackAndWhitePages: Number(data.blackAndWhitePages || 0),
+        };
+        if (previewOnly) {
+          renderEditConfigFooter();
+          return;
+        }
+        closeEditConfigModal();
+        await pollCounterQueue();
+      } catch (err) {
+        if (!editConfigState) return;
+        editConfigState.error = err && err.message ? err.message : 'Network error updating settings.';
+        editConfigState.previewLoading = false;
+        editConfigState.saving = false;
+        renderEditConfigModal();
+      }
+    }
+
+    function renderEditConfigFooter() {
+      var footerEl = document.getElementById('editConfigPreviewTotal');
+      var saveBtn = document.getElementById('editConfigSaveBtn');
+      if (!editConfigState) return;
+      if (footerEl) {
+        if (editConfigState.previewLoading) {
+          footerEl.innerHTML = '<span style="color:#64748b;">Calculating updated price...</span>';
+        } else {
+          var p = editConfigState.preview;
+          footerEl.innerHTML = 'New Total: <span style="font-size:16px; font-family:monospace; color:#047857;">₹' + Number(p.totalAmount || 0).toFixed(2) + '</span> <span style="font-size:11.5px; color:#475569; font-weight:600;">(' + p.totalPages + 'p: ' + p.blackAndWhitePages + ' B&amp;W, ' + p.colorPages + ' Color)</span>';
+        }
+      }
+      if (saveBtn) {
+        saveBtn.disabled = Boolean(editConfigState.saving);
+        saveBtn.innerText = editConfigState.saving ? 'Saving...' : 'Save Changes';
+      }
+    }
+
+    function renderEditConfigModal() {
+      if (!editConfigState) return;
+      var titleEl = document.getElementById('editConfigModalTitle');
+      var bodyEl = document.getElementById('editConfigBody');
+      if (titleEl) {
+        titleEl.innerHTML = '✏️ Edit Counter Order <span style="font-family:monospace; font-size:14px; font-weight:900; color:#064e3b; background:#ecfdf5; border:1px solid #a7f3d0; padding:2px 9px; border-radius:8px;">Token ' + escapeHtml(editConfigState.tokenLabel) + '</span>';
+      }
+      if (bodyEl) {
+        var errBanner = editConfigState.error
+          ? '<div style="margin-bottom:12px; padding:9px 12px; border-radius:8px; background:#fef2f2; border:1px solid #fecaca; color:#b91c1c; font-size:12px; font-weight:700;">⚠️ ' + escapeHtml(editConfigState.error) + '</div>'
+          : '';
+        var docsHtml = editConfigState.docs.map(function(doc, docIdx) {
+          if (doc.locked) {
+            return '<div style="border:1px solid #e2e8f0; border-radius:10px; padding:10px 12px; margin-bottom:10px; background:#f8fafc;">' +
+              '<div style="font-size:13px; font-weight:700; color:#475569;">' + (docIdx + 1) + '. ' + escapeHtml(doc.filename) + ' <span style="font-size:11px; color:#059669; font-weight:800;">(Already Printed — Locked)</span></div>' +
+              '</div>';
+          }
+          var rangesHtml = doc.ranges.map(function(r, rIdx) {
+            return '<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(98px, 1fr)); gap:8px; align-items:end; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:9px; margin-top:7px;">' +
+              '<div><label style="display:block; font-size:10px; font-weight:700; color:#64748b; margin-bottom:3px;">Color</label>' +
+                '<select onchange="updateEditConfigDocField(' + docIdx + ',' + rIdx + ',&apos;colorMode&apos;,this.value)" style="width:100%; padding:5px 7px; border:1px solid #cbd5e1; border-radius:6px; font-size:12px; background:#fff;">' +
+                  '<option value="black_and_white"' + (r.colorMode === 'black_and_white' ? ' selected' : '') + '>B&amp;W</option>' +
+                  '<option value="color"' + (r.colorMode === 'color' ? ' selected' : '') + '>Color</option>' +
+                '</select></div>' +
+              '<div><label style="display:block; font-size:10px; font-weight:700; color:#64748b; margin-bottom:3px;">Sides</label>' +
+                '<select onchange="updateEditConfigDocField(' + docIdx + ',' + rIdx + ',&apos;sideMode&apos;,this.value)" style="width:100%; padding:5px 7px; border:1px solid #cbd5e1; border-radius:6px; font-size:12px; background:#fff;">' +
+                  '<option value="single_sided"' + (r.sideMode === 'single_sided' ? ' selected' : '') + '>Single</option>' +
+                  '<option value="double_sided"' + (r.sideMode === 'double_sided' ? ' selected' : '') + '>Double</option>' +
+                '</select></div>' +
+              '<div><label style="display:block; font-size:10px; font-weight:700; color:#64748b; margin-bottom:3px;">Paper</label>' +
+                '<select onchange="updateEditConfigDocField(' + docIdx + ',' + rIdx + ',&apos;paperSize&apos;,this.value)" style="width:100%; padding:5px 7px; border:1px solid #cbd5e1; border-radius:6px; font-size:12px; background:#fff;">' +
+                  '<option value="a4"' + (r.paperSize === 'a4' ? ' selected' : '') + '>A4</option>' +
+                  '<option value="a3"' + (r.paperSize === 'a3' ? ' selected' : '') + '>A3</option>' +
+                  '<option value="letter"' + (r.paperSize === 'letter' ? ' selected' : '') + '>Letter</option>' +
+                  '<option value="legal"' + (r.paperSize === 'legal' ? ' selected' : '') + '>Legal</option>' +
+                '</select></div>' +
+              '<div><label style="display:block; font-size:10px; font-weight:700; color:#64748b; margin-bottom:3px;">From</label>' +
+                '<input type="number" min="1" max="' + doc.pageCount + '" value="' + r.startPage + '" onchange="updateEditConfigDocField(' + docIdx + ',' + rIdx + ',&apos;startPage&apos;,this.value)" style="width:100%; padding:5px 7px; border:1px solid #cbd5e1; border-radius:6px; font-size:12px; box-sizing:border-box;" /></div>' +
+              '<div><label style="display:block; font-size:10px; font-weight:700; color:#64748b; margin-bottom:3px;">To (/' + doc.pageCount + ')</label>' +
+                '<input type="number" min="1" max="' + doc.pageCount + '" value="' + r.endPage + '" onchange="updateEditConfigDocField(' + docIdx + ',' + rIdx + ',&apos;endPage&apos;,this.value)" style="width:100%; padding:5px 7px; border:1px solid #cbd5e1; border-radius:6px; font-size:12px; box-sizing:border-box;" /></div>' +
+              '<div style="display:flex; gap:5px; align-items:flex-end;">' +
+                '<div style="flex:1;"><label style="display:block; font-size:10px; font-weight:700; color:#64748b; margin-bottom:3px;">Copies</label>' +
+                '<input type="number" min="1" max="100" value="' + r.copies + '" onchange="updateEditConfigDocField(' + docIdx + ',' + rIdx + ',&apos;copies&apos;,this.value)" style="width:100%; padding:5px 7px; border:1px solid #cbd5e1; border-radius:6px; font-size:12px; box-sizing:border-box;" /></div>' +
+                (doc.ranges.length > 1
+                  ? '<button type="button" class="btn-secondary" style="padding:5px 8px; font-size:11px; color:#dc2626;" onclick="removeEditConfigRange(' + docIdx + ',' + rIdx + ')" title="Remove range">✕</button>'
+                  : '') +
+              '</div>' +
+            '</div>';
+          }).join('');
+          return '<div style="border:1px solid #cbd5e1; border-radius:11px; padding:11px 13px; margin-bottom:10px; background:#ffffff;">' +
+            '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">' +
+              '<div style="font-size:13px; font-weight:800; color:#0f172a; word-break:break-word;">' + (docIdx + 1) + '. ' + escapeHtml(doc.filename) + ' <span style="font-size:11px; font-weight:600; color:#64748b;">(' + doc.pageCount + ' pages)</span></div>' +
+              '<button type="button" class="btn-secondary" style="font-size:11px; padding:3px 8px; white-space:nowrap;" onclick="addEditConfigRange(' + docIdx + ')">+ Split Range</button>' +
+            '</div>' +
+            rangesHtml +
+          '</div>';
+        }).join('');
+        bodyEl.innerHTML = errBanner + docsHtml;
+      }
+      renderEditConfigFooter();
+    }
+
     function openTokenDetails(orderId) {
       if (!orderId) return;
       selectedTokenOrderId = orderId;
@@ -1922,10 +2270,12 @@ export class AgentWebServer {
       var isPrintingNow = activeDispatchesForOrder.length > 0 || (!isCompleted && Array.isArray(item.jobs) && item.jobs.some(function(j) { return j.status === 'print_submitted' || j.liveRoutingStatus === 'printing'; }));
 
       if (titleEl) {
+        var canEditInModal = isOrderConfigEditable(item);
         titleEl.innerHTML = [
           '<span style="font-family:monospace; font-size:18px; font-weight:900; color:#064e3b; background:#ecfdf5; border:1px solid #a7f3d0; padding:3px 10px; border-radius:9px;">Token ' + escapeHtml(tokenLabel) + '</span>',
           '<span style="font-size:13px; font-weight:700; color:#047857;">' + amountStr + '</span>',
-          '<span style="font-size:12px; font-weight:600; color:#64748b;">' + item.totalPages + ' page(s)</span>'
+          '<span style="font-size:12px; font-weight:600; color:#64748b;">' + item.totalPages + ' page(s)</span>',
+          (canEditInModal ? '<button type="button" class="btn-secondary" style="font-size:11.5px; padding:4px 10px; font-weight:700;" onclick="closeTokenDetails(); openEditConfigModal(&apos;' + safeDomId(item.id) + '&apos;)">✏️ Edit Config</button>' : '')
         ].join('');
       }
 
@@ -2068,7 +2418,7 @@ export class AgentWebServer {
     }
 
     function updateQueueBadge() {
-      const active = cachedCounterQueue.filter(i => (i.status === 'awaiting_payment' || (i.sideMode === 'double_sided' && i.status === 'partially_printed')) && !i.isExpired && (typeof i.remainingSeconds !== 'number' || i.remainingSeconds > 0));
+      const active = cachedCounterQueue.filter(i => (!i.paymentMode || i.paymentMode === 'counter') && (i.status === 'awaiting_payment' || (i.sideMode === 'double_sided' && i.status === 'partially_printed')) && !i.isExpired && (typeof i.remainingSeconds !== 'number' || i.remainingSeconds > 0));
       const badge = document.getElementById('counterQueueBadge');
       if (badge) {
         badge.innerText = active.length + ' waiting';
@@ -2313,19 +2663,20 @@ export class AgentWebServer {
 
       const nextListHtml = errorNoticeHtml + displayItems.map(function(item) {
         var isDouble = item.sideMode === "double_sided";
+        var isOnlinePaid = Boolean(item.paymentMode && item.paymentMode !== "counter");
         var isCancelled = item.status === "cancelled";
         var isCompleted = item.status === "completed" || (Array.isArray(item.jobs) && item.jobs.length > 0 && item.jobs.every(function(j) { return j.status === 'completed'; }));
         var isPartiallyPrinted = item.status === "partially_printed";
         var isOddDone = isDouble && (item.status === "partially_printed" || item.duplexStep === "odd_printed" || item.duplexStep === "even");
-        var isExpired = !isCancelled && !isCompleted && !isPartiallyPrinted && !isOddDone && (item.isExpired || item.status === "expired" || (typeof item.remainingSeconds === "number" && item.remainingSeconds <= 0) || (item.expiresAt && new Date(item.expiresAt).getTime() <= Date.now()));
+        var isExpired = !isOnlinePaid && item.status !== "paid" && item.status !== "printing" && !isCancelled && !isCompleted && !isPartiallyPrinted && !isOddDone && (item.isExpired || item.status === "expired" || (typeof item.remainingSeconds === "number" && item.remainingSeconds <= 0) || (item.expiresAt && new Date(item.expiresAt).getTime() <= Date.now()));
         var hasFailedJobs = !isCancelled && !isExpired && !isCompleted && (item.status === "failed" || (Array.isArray(item.jobs) && item.jobs.length > 0 && item.jobs.some(function(j) { return j.status === 'failed'; })));
         var failureMessage = hasFailedJobs ? ((Array.isArray(item.jobs) ? item.jobs.find(function(j) { return j.status === 'failed' && j.failureReason; }) : null) || {}).failureReason : null;
         var isPrinting = !isCancelled && !isExpired && !isCompleted && !hasFailedJobs && (item.status === "paid" || item.status === "printing" || item.status === "partially_printed") && Array.isArray(item.jobs) && item.jobs.some(function(j) { return j.status === 'print_submitted'; });
         var isProcessing = !isCancelled && !isExpired && !isCompleted && !isPrinting && !hasFailedJobs && (item.status === "paid" || item.status === "printing" || (Array.isArray(item.jobs) && item.jobs.some(function(j) { return j.status === 'queued' || j.status === 'claimed'; })));
-        var totalSecs = (isCompleted || isCancelled) ? 0 : Math.max(0, item.remainingSeconds || 0);
+        var totalSecs = (isCompleted || isCancelled || isOnlinePaid) ? 0 : Math.max(0, item.remainingSeconds || 0);
         var minutesLeft = Math.floor(totalSecs / 60);
         var secondsLeft = totalSecs % 60;
-        var validText = (isCompleted || isCancelled) ? "" : minutesLeft > 0 ? (minutesLeft + "m valid") : (secondsLeft + "s valid");
+        var validText = (isCompleted || isCancelled) ? "" : isOnlinePaid ? "Paid Online" : minutesLeft > 0 ? (minutesLeft + "m valid") : (secondsLeft + "s valid");
         var isPrecached = item.isPrecached !== false;
         var docNames = (item.documents || []).map(function(d) { return escapeHtml(d.filename); }).join(", ");
         var tokenLabel = item.tokenNumber ? ("#" + item.tokenNumber) : ("#" + (item.publicId || '').slice(0, 4));
@@ -2426,6 +2777,9 @@ export class AgentWebServer {
         var safeOrderId = safeDomId(item.id);
         var isConfirmingCancel = confirmingCancelOrderId === item.id;
         var isCancelling = cancellingOrderIds.has(item.id);
+        var canEditBtn = isOrderConfigEditable(item)
+          ? '<button type="button" class="btn-secondary" style="font-size:11px; padding:5px 9px; font-weight:700; cursor:pointer;" onclick="openEditConfigModal(&apos;' + safeOrderId + '&apos;)" title="Edit print settings (Color/B&W, Sides, Copies, Paper Size)">✏️ Edit</button>'
+          : '';
 
         var actionHtml = "";
         if (isCancelling) {
@@ -2441,6 +2795,7 @@ export class AgentWebServer {
         } else if (hasFailedJobs) {
           actionHtml = [
             '<span style="font-size:11px; font-weight:700; color:#dc2626; background:#fef2f2; border:1px solid #fca5a5; padding:5px 8px; border-radius:7px; display:inline-flex; align-items:center; gap:4px; white-space:nowrap;">⚠️ Print Held</span>',
+            canEditBtn,
             '<button type="button" class="btn-primary" style="width:auto; padding:5px 12px; font-size:11.5px; font-weight:700; background:#059669; border-color:#059669; cursor:pointer;" onclick="approveCounterOrder(',
             "'", safeOrderId, "', 'all', this, true",
             ')">🖨️ Force Print</button>',
@@ -2499,6 +2854,7 @@ export class AgentWebServer {
               '<button type="button" class="btn-primary" style="width:auto; padding:7px 14px; font-size:12px; background:linear-gradient(to bottom, #10b981, #059669);" onclick="approveCounterOrder(',
               "'", safeOrderId, "', 'odd', this",
               ')">🖨️ Print Front (Odd)</button>',
+              canEditBtn,
               '<button type="button" class="btn-secondary" style="color:#dc2626; border-color:#fca5a5; cursor:pointer;" onclick="promptCancelCounterOrder(',
               "'", safeOrderId, "'",
               ')">Cancel</button>'
@@ -2507,6 +2863,7 @@ export class AgentWebServer {
         } else if (!isDouble && isPartiallyPrinted) {
           actionHtml = [
             '<span style="font-size:12px; font-weight:700; color:#b45309; background:#fffbeb; border:1px solid #fde68a; padding:6px 10px; border-radius:8px;">⚠️ Partially Printed</span>',
+            canEditBtn,
             '<button type="button" class="btn-secondary" style="font-size:11px; padding:6px 10px; cursor:pointer;" onclick="approveCounterOrder(',
             "'", safeOrderId, "', 'all', this",
             ')" title="Re-dispatch all pages">🖨️ Re-Print</button>'
@@ -2516,6 +2873,7 @@ export class AgentWebServer {
             '<button type="button" class="btn-primary" style="width:auto; padding:7px 14px; font-size:12px;" onclick="approveCounterOrder(',
             "'", safeOrderId, "', 'all', this",
             ')">🖨️ Print &amp; Approve</button>',
+            canEditBtn,
             '<button type="button" class="btn-secondary" style="color:#dc2626; border-color:#fca5a5; cursor:pointer;" onclick="promptCancelCounterOrder(',
             "'", safeOrderId, "'",
             ')">Cancel</button>'
@@ -2569,6 +2927,7 @@ export class AgentWebServer {
               '<div style="flex:1 1 auto; min-width:0; overflow:hidden;">',
                 '<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">',
                   '<button type="button" class="token-link-btn" data-token-order-id="' + safeOrderId + '" onclick="openTokenDetails(\\'' + safeOrderId + '\\')" title="Click to see exact printer assignment">Token ' + tokenLabel + '</button>',
+                  (isOnlinePaid ? '<span style="font-size:10.5px; font-weight:800; color:#065f46; background:#ecfdf5; border:1px solid #6ee7b7; padding:1px 7px; border-radius:999px; white-space:nowrap;">💳 PAID ONLINE</span>' : ''),
                   '<span style="font-size:12px; font-weight:800; color:#047857; background:#d1fae5; border:1px solid #6ee7b7; padding:1px 8px; border-radius:6px; white-space:nowrap;">' + amountStr + '</span>',
                   '<span style="font-size:12px; font-weight:600; color:var(--text-muted);">&bull; ' + item.totalPages + ' Pages (' + item.blackAndWhitePages + ' B&amp;W, ' + item.colorPages + ' Color)</span>',
                   printerChipHtml,

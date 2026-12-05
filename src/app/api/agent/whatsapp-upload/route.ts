@@ -112,8 +112,9 @@ export async function POST(request: Request) {
       }),
     );
 
-    // 2. Batch insert into documents table
-    const documentsToInsert = preparedDocs.map(({ id, storagePath, doc }) => ({
+    // 2. Batch insert into documents table with strictly monotonic created_at ordering
+    const docInsertBaseMs = Date.now();
+    const documentsToInsert = preparedDocs.map(({ id, storagePath, doc }, idx) => ({
       id,
       shop_id: shop.id,
       order_id: orderId,
@@ -125,6 +126,7 @@ export async function POST(request: Request) {
       processing_status: "ready",
       normalized_storage_path: storagePath,
       normalized_mime_type: "application/pdf",
+      created_at: new Date(docInsertBaseMs + idx).toISOString(),
     }));
 
     const { error: docInsertError } = await client.from("documents").insert(documentsToInsert);

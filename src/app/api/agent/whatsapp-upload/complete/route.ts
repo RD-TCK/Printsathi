@@ -80,11 +80,11 @@ export async function POST(request: Request) {
       storagePath: string;
       pageCount: number;
       sizeBytes: number;
-    }> = [];
+    }> = new Array(documents.length);
 
-    // Process all uploaded documents in parallel
+    // Process all uploaded documents in parallel, preserving exact input sequence by slot index
     await Promise.all(
-      documents.map(async (doc) => {
+      documents.map(async (doc, idx) => {
         const { data: blob, error: downloadError } = await client.storage
           .from("print-documents")
           .download(doc.storagePath);
@@ -124,18 +124,19 @@ export async function POST(request: Request) {
           }
         }
 
-        processedDocuments.push({
+        processedDocuments[idx] = {
           id: doc.id,
           filename: normalized.filename,
           storagePath: finalStoragePath,
           pageCount: normalized.pageCount,
           sizeBytes: normalized.bytes.length,
-        });
+        };
       }),
     );
 
-    // Batch insert into documents table
-    const documentsToInsert = processedDocuments.map((doc) => ({
+    // Batch insert into documents table with strictly monotonic created_at ordering
+    const docInsertBaseMs = Date.now();
+    const documentsToInsert = processedDocuments.map((doc, idx) => ({
       id: doc.id,
       shop_id: shop.id,
       order_id: orderId,
@@ -147,6 +148,7 @@ export async function POST(request: Request) {
       processing_status: "ready",
       normalized_storage_path: doc.storagePath,
       normalized_mime_type: "application/pdf",
+      created_at: new Date(docInsertBaseMs + idx).toISOString(),
     }));
 
     const { error: insertError } = await client.from("documents").insert(documentsToInsert);

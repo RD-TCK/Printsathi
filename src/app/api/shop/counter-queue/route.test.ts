@@ -79,6 +79,7 @@ describe("Counter Queue API", () => {
         return {
           select: vi.fn().mockReturnThis(),
           eq: vi.fn().mockReturnThis(),
+          or: vi.fn().mockReturnThis(),
           gte: vi.fn().mockReturnThis(),
           order: orderMock,
         };
@@ -105,5 +106,72 @@ describe("Counter Queue API", () => {
     expect(item.documents[0].pageCount).toBe(9);
     expect(item.documents[1].filename).toBe("IMG-20261022-WA0002.jpg");
     expect(item.documents[1].pageCount).toBe(1);
+  });
+
+  it("includes paid online orders with token numbers without counting them as awaiting counter approval", async () => {
+    const onlineOrder = {
+      id: "order-online-1",
+      public_id: "ord-on-1",
+      token_number: 15,
+      status: "paid",
+      payment_mode: "online",
+      total_amount: 30,
+      total_pages: 6,
+      color_pages: 6,
+      black_and_white_pages: 0,
+      expires_at: null,
+      created_at: new Date().toISOString(),
+      documents: [{ id: "doc-on-1", original_filename: "brochure.pdf", page_count: 6 }],
+      print_jobs: [
+        {
+          id: "job-on-1",
+          document_id: "doc-on-1",
+          status: "queued",
+          total_pages: 6,
+          total_amount: 30,
+          duplex_step: "none",
+          print_job_pages: [{ side_mode: "single_sided", color_mode: "color", start_page: 1, end_page: 6, copies: 1 }],
+        },
+      ],
+    };
+
+    mockAdminClient.from.mockImplementation((table: string) => {
+      if (table === "shop_settings") {
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          maybeSingle: vi.fn().mockResolvedValue({ data: { payment_mode: "both" } }),
+        };
+      }
+      if (table === "orders") {
+        const orderMock = vi.fn().mockImplementation(() => ({
+          order: vi.fn().mockResolvedValue({ data: [onlineOrder], error: null }),
+        }));
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          or: vi.fn().mockReturnThis(),
+          gte: vi.fn().mockReturnThis(),
+          order: orderMock,
+        };
+      }
+      return {};
+    });
+
+    const response = await GET(
+      new Request("http://localhost:3000/api/shop/counter-queue", {
+        headers: { "x-agent-token": "valid-token" },
+      }),
+    );
+    expect(response.status).toBe(200);
+    const json = (await response.json()) as {
+      queue: Array<{ tokenNumber: number; paymentMode: string; isExpired: boolean }>;
+      pendingCount: number;
+    };
+    expect(json.queue).toHaveLength(1);
+    expect(json.queue[0].tokenNumber).toBe(15);
+    expect(json.queue[0].paymentMode).toBe("online");
+    expect(json.queue[0].isExpired).toBe(false);
+    expect(json.pendingCount).toBe(0);
   });
 });

@@ -166,7 +166,7 @@ export default async function MyOrdersPage() {
                         <span className="font-mono text-sm font-semibold text-slate-900">
                           #{order.public_id || order.id.slice(0, 8).toUpperCase()}
                         </span>
-                        {order.payment_mode === "counter" && order.token_number ? (
+                        {order.token_number ? (
                           <span className="rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[11px] font-black text-emerald-800 font-mono">
                             TOKEN #{order.token_number}
                           </span>

@@ -53,14 +53,16 @@ async function startDesktopAgent() {
     }
   }
 
+  let conflictErrorMessage: string | null = null;
   try {
     await agentDaemon.start();
     webServer = new AgentWebServer(4321);
     const port = await webServer.start();
     dashboardUrl = `http://127.0.0.1:${port}`;
   } catch (error) {
+    conflictErrorMessage = error instanceof Error ? error.message : String(error);
     logger.warn("Primary port 4321 busy or daemon already started, searching available dashboard port:", {
-      error: error instanceof Error ? error.message : String(error),
+      error: conflictErrorMessage,
     });
     for (let port = 4321; port <= 4330; port += 1) {
       try {
@@ -79,11 +81,27 @@ async function startDesktopAgent() {
       try {
         webServer = new AgentWebServer(0);
         const port = await webServer.start();
-        dashboardUrl = `http://127.0.0.1:${port}`;
+        if (port > 0) {
+          dashboardUrl = `http://127.0.0.1:${port}`;
+        }
       } catch {
-        dashboardUrl = "http://127.0.0.1:4321";
+        // Handled below with an inline fallback screen instead of failing loadURL with ERR_CONNECTION_REFUSED
       }
     }
+  }
+
+  if (!dashboardUrl) {
+    const safeReason = (conflictErrorMessage || "Could not bind local dashboard port 4321.")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+    dashboardUrl = `data:text/html;charset=utf-8,${encodeURIComponent(
+      `<!DOCTYPE html><html><body style="font-family:system-ui,sans-serif;padding:40px;background:#f8fafc;color:#0f172a;">
+        <h2 style="margin:0 0 10px;">Printiva Desktop Agent Already Running</h2>
+        <p style="color:#475569;line-height:1.6;">${safeReason}</p>
+        <p style="color:#475569;line-height:1.6;">Right-click the existing <b>Printiva Desktop Agent</b> icon in your Windows system tray and choose <b>Quit</b> (or stop the background Printiva service), then relaunch.</p>
+      </body></html>`,
+    )}`;
   }
 
   createTray();
@@ -154,12 +172,16 @@ function createWindow() {
     return { action: "allow" };
   });
 
-  void mainWindow.loadURL(dashboardUrl).catch((err) => {
-    logger.warn("Initial agent loadURL failed, retrying:", { error: String(err) });
-    setTimeout(() => {
-      mainWindow?.loadURL(dashboardUrl).catch(() => {});
-    }, 1000);
-  });
+  const loadDashboardWithRetry = (attempt: number) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    void mainWindow.loadURL(dashboardUrl).catch((err) => {
+      logger.warn(`Initial agent loadURL failed (attempt ${attempt}), retrying:`, { error: String(err) });
+      if (attempt < 4) {
+        setTimeout(() => loadDashboardWithRetry(attempt + 1), 800 * attempt);
+      }
+    });
+  };
+  loadDashboardWithRetry(1);
   const isLaunchedHiddenNow = () =>
     process.argv.includes("--hidden") ||
     Boolean((app.getLoginItemSettings() as { wasOpenedAsHidden?: boolean }).wasOpenedAsHidden);

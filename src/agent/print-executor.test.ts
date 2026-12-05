@@ -821,5 +821,66 @@ describe("PDF print submission", () => {
       expect(evenRes.success).toBe(true);
       expect(evenWidths).toEqual([220]); // Page 3 printed on back!
     });
+
+    it("isolates a single corrupt PDF in prepareAndPrintBatch and still prints healthy files sequentially", async () => {
+      const p1 = path.join(directory, "seq_good_1.pdf");
+      const p2Bad = path.join(directory, "seq_bad_2.pdf");
+      const p3 = path.join(directory, "seq_good_3.pdf");
+
+      const d1 = await PDFDocument.create();
+      d1.addPage([200, 300]);
+      fs.writeFileSync(p1, await d1.save());
+
+      fs.writeFileSync(p2Bad, Buffer.from("NOT_A_VALID_PDF_BYTES"));
+
+      const d3 = await PDFDocument.create();
+      d3.addPage([250, 350]);
+      fs.writeFileSync(p3, await d3.save());
+
+      let mergedWidths: number[] = [];
+      mocks.execute.mockImplementation(async (_file, args, _options, callback) => {
+        const merged = await PDFDocument.load(fs.readFileSync(args.at(-1)));
+        mergedWidths = merged.getPages().map((p) => p.getWidth());
+        callback(null, "", "");
+      });
+
+      const batchItems = [
+        { id: "seq-ok-1", sourcePath: p1, name: "1.pdf" },
+        { id: "seq-bad-2", sourcePath: p2Bad, name: "2_bad.pdf" },
+        { id: "seq-ok-3", sourcePath: p3, name: "3.pdf" },
+      ].map((x) => ({
+        sourcePath: x.sourcePath,
+        job: {
+          id: x.id,
+          orderId: "order-isolate",
+          documentId: x.id,
+          shopId: "shop-1",
+          totalPages: 1,
+          totalAmount: 1,
+          currency: "INR",
+          printAttempts: 1,
+          maxAttempts: 3,
+          claimedAt: new Date().toISOString(),
+          claimExpiresAt: new Date().toISOString(),
+          defaultPrinter: printerName,
+          document: {
+            id: x.id,
+            storagePath: x.sourcePath,
+            originalFilename: x.name,
+            mimeType: "application/pdf",
+            sizeBytes: 100,
+            pageCount: 1,
+          },
+          pagesConfig: [{ startPage: 1, endPage: 1, colorMode: "black_and_white", paperSize: "a4", sideMode: "single_sided" }],
+        } as ClaimedJob,
+      }));
+
+      const res = await prepareAndPrintBatch(batchItems, printerName, { includeSeparatorPage: false });
+      expect(res.success).toBe(true);
+      expect(res.pagesSubmitted).toBe(2);
+      expect(res.failedItems).toHaveLength(1);
+      expect(res.failedItems?.[0].jobId).toBe("seq-bad-2");
+      expect(mergedWidths).toEqual([200, 250]);
+    });
   });
 });

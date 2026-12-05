@@ -431,7 +431,7 @@ export function LandingScrollStage() {
                 href="/download"
                 className="group font-medium text-emerald-800 hover:text-emerald-950 dark:text-emerald-400 dark:hover:text-emerald-300 hover:underline inline-flex items-center gap-1 transition-all duration-200 hover:-translate-y-0.5"
               >
-                Download for Windows (v1.8.41)
+                Download for Windows (v1.8.42)
                 <Download className="size-3 text-emerald-800 dark:text-emerald-400 transition-transform duration-200 group-hover:translate-y-0.5" />
               </Link>
               <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>

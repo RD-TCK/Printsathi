@@ -34,6 +34,17 @@ import {
 
 export const MAX_WHATSAPP_FILES_PER_LINK = 10;
 
+/** Sorts WhatsApp attachments chronologically by sender timestamp and arrival sequence. */
+export function sortWhatsAppBatchAttachments<
+  T extends { msgTimestampSec?: number; arrivalSeq?: number },
+>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => {
+    const tsDiff = (a.msgTimestampSec || 0) - (b.msgTimestampSec || 0);
+    if (tsDiff !== 0) return tsDiff;
+    return (a.arrivalSeq || 0) - (b.arrivalSeq || 0);
+  });
+}
+
 /** Splits an attachment list into configuration-link chunks with at most `maxPerLink` files each. */
 export function splitIntoWhatsAppChunks<T>(
   items: readonly T[],
@@ -73,6 +84,8 @@ interface PendingWhatsAppAttachment {
   mediaBuffer: Buffer;
   filename: string;
   mimetype: string;
+  arrivalSeq?: number;
+  msgTimestampSec?: number;
 }
 
 interface PendingSenderBatch {
@@ -197,6 +210,7 @@ export class WhatsAppAgentService {
   private lastTextReplyBySender: Map<string, number> = new Map();
   private processedMessageIds: Set<string> = new Set();
   private inFlightDownloads: Map<string, number> = new Map();
+  private attachmentArrivalSeq = 0;
   private isStarting = false;
   private socketGeneration = 0;
 
@@ -263,6 +277,8 @@ export class WhatsAppAgentService {
             filename: att.filename,
             mimetype: att.mimetype,
             bufferFile,
+            arrivalSeq: att.arrivalSeq,
+            msgTimestampSec: att.msgTimestampSec,
           };
         }),
       };
@@ -307,6 +323,8 @@ export class WhatsAppAgentService {
                 mediaBuffer: fs.readFileSync(bufPath),
                 filename: att.filename,
                 mimetype: att.mimetype,
+                arrivalSeq: att.arrivalSeq,
+                msgTimestampSec: att.msgTimestampSec,
               });
             }
           }
@@ -898,8 +916,9 @@ export class WhatsAppAgentService {
       return;
     }
 
-    // Mark as processed so we never duplicate
+    // Mark as processed so we never duplicate and capture sequence BEFORE async download
     this.markMessageProcessed(msgId);
+    const arrivalSeq = ++this.attachmentArrivalSeq;
 
     logger.info(
       `Received WhatsApp ${documentMsg ? "document" : "image"} from ${senderName} (+${senderPhone}): "${filename}"`,
@@ -929,7 +948,7 @@ export class WhatsAppAgentService {
       clearTimeout(activeBatch.timer);
       activeBatch.timer = setTimeout(() => {
         void this.flushBatch(remoteJid);
-      }, 3000);
+      }, 5000);
     }
 
     try {
@@ -950,9 +969,9 @@ export class WhatsAppAgentService {
 
       const mimetype = documentMsg?.mimetype || imageMsg?.mimetype || "application/octet-stream";
 
-      // 2. Queue into sender batch with debounce window (3.0s) to bundle multiple images/PDFs into ONE order
-      const DEBOUNCE_MS = 3000;
-      const MAX_BATCH_WAIT_MS = 30000;
+      // 2. Queue into sender batch with debounce window (5.0s) to bundle multi-file bursts without premature splitting
+      const DEBOUNCE_MS = 5000;
+      const MAX_BATCH_WAIT_MS = 45000;
       const existingBatch = this.pendingBatches.get(remoteJid) || this.retryBatches.get(remoteJid);
       const now = Date.now();
 
@@ -971,7 +990,14 @@ export class WhatsAppAgentService {
           existingBatch.retryCount = 0;
           existingBatch.nextRetryAt = 0;
         }
-        existingBatch.attachments.push({ msg, mediaBuffer, filename, mimetype });
+        existingBatch.attachments.push({
+          msg,
+          mediaBuffer,
+          filename,
+          mimetype,
+          arrivalSeq,
+          msgTimestampSec,
+        });
         existingBatch.lastMessage = msg;
         existingBatch.senderName = senderName;
         existingBatch.senderPhone = senderPhone;
@@ -992,7 +1018,16 @@ export class WhatsAppAgentService {
           senderPhone,
           senderName,
           remoteJid,
-          attachments: [{ msg, mediaBuffer, filename, mimetype }],
+          attachments: [
+            {
+              msg,
+              mediaBuffer,
+              filename,
+              mimetype,
+              arrivalSeq,
+              msgTimestampSec,
+            },
+          ],
           lastMessage: msg,
           firstQueuedAt: now,
           timer: setTimeout(() => {
@@ -1146,8 +1181,11 @@ export class WhatsAppAgentService {
       const serverUrl = config.serverUrl.replace(/\/+$/, "");
       const uploadUrl = `${serverUrl}/api/agent/whatsapp-upload`;
 
+      // Sort attachments strictly by WhatsApp message timestamp / arrival sequence BEFORE splitting into chunks
+      const orderedAttachments = sortWhatsAppBatchAttachments(attachments);
+
       // Cap each configuration link to 10 documents; >10 files split across separate links/orders
-      const chunks = splitIntoWhatsAppChunks(attachments, MAX_WHATSAPP_FILES_PER_LINK);
+      const chunks = splitIntoWhatsAppChunks(orderedAttachments, MAX_WHATSAPP_FILES_PER_LINK);
 
       logger.info(
         `Uploading batch of ${attachments.length} document(s) for +${senderPhone} in ${chunks.length} chunk(s) (max ${MAX_WHATSAPP_FILES_PER_LINK}/link)...`,
@@ -1213,6 +1251,8 @@ export class WhatsAppAgentService {
             allChunkFilesSkippedLocally = true;
           } else if (successfulDocs.length > 0) {
             const registerUrl = `${serverUrl}/api/agent/whatsapp-upload/register-local`;
+            // Keep register-local JSON safely under serverless 4.5MB limit; large preview sets upload cleanly per-doc via preview-image
+            let inlinePreviewBudget = 2_400_000;
             const registerRes = await fetch(registerUrl, {
               method: "POST",
               headers: {
@@ -1222,13 +1262,20 @@ export class WhatsAppAgentService {
               body: JSON.stringify({
                 customerPhone: senderPhone,
                 customerName: senderName,
-                documents: successfulDocs.map((d) => ({
-                  id: d.id,
-                  filename: d.filename,
-                  pageCount: d.pageCount,
-                  sizeBytes: d.sizeBytes,
-                  previewBase64: d.previewBase64,
-                })),
+                documents: successfulDocs.map((d) => {
+                  let inlinePreview: string | undefined = undefined;
+                  if (d.previewBase64 && d.previewBase64.length <= inlinePreviewBudget) {
+                    inlinePreview = d.previewBase64;
+                    inlinePreviewBudget -= d.previewBase64.length;
+                  }
+                  return {
+                    id: d.id,
+                    filename: d.filename,
+                    pageCount: d.pageCount,
+                    sizeBytes: d.sizeBytes,
+                    previewBase64: inlinePreview,
+                  };
+                }),
               }),
             });
 

@@ -60,8 +60,8 @@ export async function GET(request: Request) {
     .eq("shop_id", shopId)
     .maybeSingle();
 
-  // Fetch counter orders created today (IST) or with active 1-hr token window across midnight
-  const ordersQuery = adminClient
+  // Fetch counter orders AND paid online orders created today (IST) so every token (counter or paid online) is visible in the queue
+  const baseOrdersQuery = adminClient
     .from("orders")
     .select(
       `
@@ -79,7 +79,8 @@ export async function GET(request: Request) {
       documents (
         id,
         original_filename,
-        page_count
+        page_count,
+        created_at
       ),
       print_jobs (
         id,
@@ -101,8 +102,18 @@ export async function GET(request: Request) {
       )
     `,
     )
-    .eq("shop_id", shopId)
-    .eq("payment_mode", "counter")
+    .eq("shop_id", shopId);
+
+  const orMethod = (baseOrdersQuery as unknown as { or?: (filter: string) => typeof baseOrdersQuery }).or;
+  const filteredOrdersQuery =
+    typeof orMethod === "function"
+      ? orMethod.call(
+          baseOrdersQuery,
+          "payment_mode.eq.counter,and(payment_mode.eq.online,status.in.(paid,printing,partially_printed,completed))",
+        )
+      : baseOrdersQuery.eq("payment_mode", "counter");
+
+  const ordersQuery = filteredOrdersQuery
     .gte("created_at", queueSince.toISOString())
     .order("token_number", { ascending: false, nullsFirst: false })
     .order("created_at", { ascending: false });
@@ -146,7 +157,12 @@ export async function GET(request: Request) {
         ? new Date(new Date(o.created_at).getTime() + 60 * 60 * 1000)
         : null;
 
-    const rawJobs = Array.isArray(o.print_jobs) ? o.print_jobs : [];
+    const rawJobs = (Array.isArray(o.print_jobs) ? [...o.print_jobs] : []).sort((a, b) => {
+      const ta = new Date((a as { created_at?: string }).created_at || 0).getTime();
+      const tb = new Date((b as { created_at?: string }).created_at || 0).getTime();
+      if (ta !== tb) return ta - tb;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
     const isCompleted = o.status === "completed" || (rawJobs.length > 0 && rawJobs.every((j: { status: string }) => j.status === "completed"));
     const isPaid = ["paid", "completed", "partially_printed", "printing"].includes(o.status);
     const isCancelled = o.status === "cancelled";
@@ -198,9 +214,14 @@ export async function GET(request: Request) {
       }
     }
 
-    const rawDocuments = (Array.isArray(o.documents) ? o.documents : []).filter(
-      (d) => !/\(All \d+ pictures combined\)/i.test(d.original_filename || ""),
-    );
+    const rawDocuments = (Array.isArray(o.documents) ? [...o.documents] : [])
+      .filter((d) => !/\(All \d+ pictures combined\)/i.test(d.original_filename || ""))
+      .sort((a, b) => {
+        const ta = new Date((a as { created_at?: string }).created_at || 0).getTime();
+        const tb = new Date((b as { created_at?: string }).created_at || 0).getTime();
+        if (ta !== tb) return ta - tb;
+        return String(a.id || "").localeCompare(String(b.id || ""));
+      });
     const rawDocsPageSum = rawDocuments.reduce((sum, d) => sum + Math.max(1, d.page_count || 1), 0);
     const configuredPrintedPagesSum = rawJobs.reduce((jobAcc, j) => {
       const rawPages = Array.isArray(j.print_job_pages) ? j.print_job_pages : [];
@@ -250,6 +271,7 @@ export async function GET(request: Request) {
       id: o.id,
       publicId: o.public_id,
       tokenNumber: o.token_number,
+      paymentMode: o.payment_mode === "counter" ? "counter" : "online",
       status: isExpired ? "expired" : o.status,
       totalAmount: Number(o.total_amount),
       totalPages,
@@ -305,6 +327,7 @@ export async function GET(request: Request) {
 
   const pendingActive = queueItems.filter(
     (item) =>
+      item.paymentMode === "counter" &&
       (item.status === "awaiting_payment" || item.status === "partially_printed") &&
       !item.isExpired &&
       item.remainingSeconds > 0,

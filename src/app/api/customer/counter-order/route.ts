@@ -112,7 +112,7 @@ export async function POST(request: Request) {
     .select("id, order_id, page_count, original_filename, created_at")
     .eq("order_id", orderId)
     .eq("shop_id", shop.id)
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: true });
 
   const documentMap = new Map((documents ?? []).map((doc) => [doc.id, doc]));
   const { data: rules } = await client
@@ -258,6 +258,7 @@ export async function POST(request: Request) {
 
   const jobsToInsert: Array<Record<string, unknown>> = [];
   const pagesToInsert: Array<Record<string, unknown>> = [];
+  const jobInsertBaseMs = Date.now();
 
   for (let idx = 0; idx < resolvedJobs.length; idx++) {
     const item = resolvedJobs[idx];
@@ -281,6 +282,7 @@ export async function POST(request: Request) {
       copies: item.maxCopies,
       total_amount: Number((jobCents / 100).toFixed(2)),
       idempotency_key: crypto.randomUUID(),
+      created_at: new Date(jobInsertBaseMs + idx).toISOString(),
     });
 
     for (const range of item.ranges) {

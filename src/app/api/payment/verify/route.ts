@@ -52,7 +52,7 @@ export async function POST(request: Request) {
   // 1. Fetch order and verify authorization
   const { data: order, error: orderError } = await adminClient
     .from("orders")
-    .select("id, public_id, shop_id, customer_id, status, total_amount, currency, guest_access_token_hash")
+    .select("id, public_id, shop_id, customer_id, status, token_number, total_amount, currency, guest_access_token_hash")
     .eq("id", orderId)
     .maybeSingle();
 
@@ -190,8 +190,9 @@ export async function POST(request: Request) {
   // 5. Idempotency Check: Already verified with this payment ID
   if (payment.status === "verified") {
     if (payment.provider_payment_id === razorpayPaymentId) {
+      let releaseResult: { tokenNumber: number | null; status: string };
       try {
-        await releasePaidOrder(adminClient, order.id);
+        releaseResult = await releasePaidOrder(adminClient, order.id);
       } catch (error) {
         return NextResponse.json(
           { error: error instanceof Error ? error.message : "Queue update failed" },
@@ -203,6 +204,7 @@ export async function POST(request: Request) {
         verified: true,
         orderId: order.id,
         publicOrderId: order.public_id,
+        tokenNumber: releaseResult.tokenNumber ?? order.token_number ?? null,
         paymentId: razorpayPaymentId,
         status: "paid",
         amount: Number(payment.amount),
@@ -315,8 +317,9 @@ export async function POST(request: Request) {
       .maybeSingle();
 
     if (currentPayment?.status === "verified" && currentPayment.provider_payment_id === razorpayPaymentId) {
+      let releaseResult: { tokenNumber: number | null; status: string };
       try {
-        await releasePaidOrder(adminClient, order.id);
+        releaseResult = await releasePaidOrder(adminClient, order.id);
       } catch (error) {
         return NextResponse.json(
           { error: error instanceof Error ? error.message : "Queue update failed" },
@@ -328,6 +331,7 @@ export async function POST(request: Request) {
         verified: true,
         orderId: order.id,
         publicOrderId: order.public_id,
+        tokenNumber: releaseResult.tokenNumber ?? order.token_number ?? null,
         paymentId: razorpayPaymentId,
         status: "paid",
         amount: Number(currentPayment.amount),
@@ -342,8 +346,9 @@ export async function POST(request: Request) {
     );
   }
 
+  let releaseResult: { tokenNumber: number | null; status: string };
   try {
-    await releasePaidOrder(adminClient, order.id);
+    releaseResult = await releasePaidOrder(adminClient, order.id);
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Queue update failed" },
@@ -394,6 +399,7 @@ export async function POST(request: Request) {
     verified: true,
     orderId: order.id,
     publicOrderId: order.public_id,
+    tokenNumber: releaseResult.tokenNumber ?? order.token_number ?? null,
     paymentId: razorpayPaymentId,
     status: "paid",
     amount: Number(payment.amount),

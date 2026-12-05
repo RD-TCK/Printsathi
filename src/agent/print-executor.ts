@@ -81,6 +81,7 @@ export interface PrintExecutionResult {
   pagesSubmitted: number;
   errorMessage?: string;
   duplexModeUsed?: "hardware" | "manual_odd" | "manual_even" | "simplex";
+  failedItems?: Array<{ jobId: string; errorMessage: string }>;
 }
 
 function runPowerShellInline(script: string, timeoutMs = 5000): Promise<string> {
@@ -1179,6 +1180,7 @@ export async function prepareAndPrintBatch(
     }
 
     const isHardwareDuplex = hasDoubleSided && targetSupportsHardwareDuplex;
+    const itemFailures: Array<{ jobId: string; errorMessage: string }> = [];
     const { totalCalculatedPages, batchSpoolPath } = await withBatchPdfBuildSlot(async () => {
       const outputPdf = await PDFDocument.create();
       let calcPages = 0;
@@ -1186,57 +1188,66 @@ export async function prepareAndPrintBatch(
 
       for (let itemIdx = 0; itemIdx < batchItems.length; itemIdx++) {
         const item = batchItems[itemIdx];
-        let sourcePdf: PDFDocument | null = await loadSourceAsPdfDocument(item.sourcePath);
-        const activeConfigs = item.pagesConfigOverride || item.job.pagesConfig;
-        const configsToProcess =
-          activeConfigs && activeConfigs.length > 0
-            ? activeConfigs
-            : [
-                {
-                  startPage: 1,
-                  endPage: sourcePdf.getPageCount(),
-                  copies: 1,
-                  sideMode: hasDoubleSided ? ("double_sided" as const) : ("single_sided" as const),
-                  colorMode: "black_and_white" as const,
-                  paperSize: "a4" as const,
-                },
-              ];
+        let sourcePdf: PDFDocument | null = null;
+        try {
+          sourcePdf = await loadSourceAsPdfDocument(item.sourcePath);
+          const activeConfigs = item.pagesConfigOverride || item.job.pagesConfig;
+          const configsToProcess =
+            activeConfigs && activeConfigs.length > 0
+              ? activeConfigs
+              : [
+                  {
+                    startPage: 1,
+                    endPage: sourcePdf.getPageCount(),
+                    copies: 1,
+                    sideMode: hasDoubleSided ? ("double_sided" as const) : ("single_sided" as const),
+                    colorMode: "black_and_white" as const,
+                    paperSize: "a4" as const,
+                  },
+                ];
 
-        if (sourcePdf.getPageCount() > 0) {
-          const firstP = sourcePdf.getPage(0);
-          defaultPageSize = [firstP.getWidth(), firstP.getHeight()];
-        }
-
-        for (const config of configsToProcess) {
-          const start = Math.max(1, config.startPage);
-          const end = Math.min(sourcePdf.getPageCount(), config.endPage);
-          const copies = Math.max(1, config.copies ?? 1);
-
-          const pageIndices: number[] = [];
-          for (let i = start; i <= end; i++) {
-            pageIndices.push(i - 1);
+          if (sourcePdf.getPageCount() > 0) {
+            const firstP = sourcePdf.getPage(0);
+            defaultPageSize = [firstP.getWidth(), firstP.getHeight()];
           }
 
-          const rangeCount = pageIndices.length;
-          if (rangeCount > 0) {
-            for (let c = 0; c < copies; c++) {
-              const copiedPages = await outputPdf.copyPages(sourcePdf, pageIndices);
-              copiedPages.forEach((p) => outputPdf.addPage(p));
-              calcPages += rangeCount;
+          for (const config of configsToProcess) {
+            const start = Math.max(1, config.startPage);
+            const end = Math.min(sourcePdf.getPageCount(), config.endPage);
+            const copies = Math.max(1, config.copies ?? 1);
 
-              // In hardware duplex, if a document or copy has an odd number of pages,
-              // pad with an empty page so the next document doesn't print on the back side!
-              if (isHardwareDuplex && rangeCount % 2 === 1) {
-                const lastP = copiedPages[copiedPages.length - 1];
-                const { width, height } = lastP.getSize();
-                outputPdf.addPage([width, height]);
+            const pageIndices: number[] = [];
+            for (let i = start; i <= end; i++) {
+              pageIndices.push(i - 1);
+            }
+
+            const rangeCount = pageIndices.length;
+            if (rangeCount > 0) {
+              for (let c = 0; c < copies; c++) {
+                const copiedPages = await outputPdf.copyPages(sourcePdf, pageIndices);
+                copiedPages.forEach((p) => outputPdf.addPage(p));
+                calcPages += rangeCount;
+
+                // In hardware duplex, if a document or copy has an odd number of pages,
+                // pad with an empty page so the next document doesn't print on the back side!
+                if (isHardwareDuplex && rangeCount % 2 === 1) {
+                  const lastP = copiedPages[copiedPages.length - 1];
+                  const { width, height } = lastP.getSize();
+                  outputPdf.addPage([width, height]);
+                }
               }
             }
           }
+        } catch (itemErr) {
+          const msg = itemErr instanceof Error ? itemErr.message : "Failed to load document pages for printing.";
+          logger.error(
+            `Isolating broken file "${item.job.document?.originalFilename || item.job.id}" in batch so healthy files print in sequence: ${msg}`,
+          );
+          itemFailures.push({ jobId: item.job.id, errorMessage: msg });
+        } finally {
+          // Drop reference immediately for GC and yield between files on large batches so low-end CPUs keep UI & heartbeats responsive
+          sourcePdf = null;
         }
-
-        // Drop reference immediately for GC and yield between files on large batches so low-end CPUs keep UI & heartbeats responsive
-        sourcePdf = null;
         if (batchItems.length >= 4 && itemIdx < batchItems.length - 1) {
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
@@ -1267,12 +1278,23 @@ export async function prepareAndPrintBatch(
     });
 
     if (!batchSpoolPath || totalCalculatedPages === 0) {
+      if (itemFailures.length > 0 && itemFailures.length === batchItems.length) {
+        return {
+          success: false,
+          status: "PRINT_FAILED",
+          printerName: targetPrinterName,
+          pagesSubmitted: 0,
+          errorMessage: itemFailures[0].errorMessage,
+          failedItems: itemFailures,
+        };
+      }
       return {
         success: true,
         status: "PRINT_SUBMITTED",
         printerName: targetPrinterName,
         pagesSubmitted: 0,
         duplexModeUsed: isHardwareDuplex ? "hardware" : "simplex",
+        ...(itemFailures.length > 0 ? { failedItems: itemFailures } : {}),
       };
     }
     tempExtractedPath = batchSpoolPath;
@@ -1342,6 +1364,7 @@ export async function prepareAndPrintBatch(
       printerName: targetPrinterName,
       pagesSubmitted: totalCalculatedPages,
       duplexModeUsed: isHardwareDuplex ? "hardware" : "simplex",
+      ...(itemFailures.length > 0 ? { failedItems: itemFailures } : {}),
     };
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : "Print batch execution error";

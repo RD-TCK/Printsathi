@@ -193,7 +193,8 @@ export async function POST(request: Request) {
       .eq("order_id", claimed.order_id)
       .neq("id", claimed.job_id)
       .eq("status", "queued")
-      .order("created_at", { ascending: true });
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true });
 
     if (sibErr) {
       console.error(`Failed to query sibling jobs for order ${claimed.order_id}:`, sibErr);

@@ -254,8 +254,9 @@ export async function POST(request: Request) {
       throw firstUploadErr instanceof Error ? firstUploadErr : new Error("Could not securely store the document.");
     }
 
-    // 2. Batch insert all documents in a single round-trip query instead of N serial/parallel queries
-    const documentsToInsert = preparedDocs.map(({ id, storagePath, doc }) => ({
+    // 2. Batch insert all documents in a single round-trip query with strictly monotonic created_at ordering
+    const docInsertBaseMs = Date.now();
+    const documentsToInsert = preparedDocs.map(({ id, storagePath, doc }, idx) => ({
       id,
       shop_id: shop.id,
       order_id: orderId,
@@ -268,6 +269,7 @@ export async function POST(request: Request) {
       processing_status: "ready",
       normalized_storage_path: storagePath,
       normalized_mime_type: "application/pdf",
+      created_at: new Date(docInsertBaseMs + idx).toISOString(),
     }));
 
     const { error: batchInsertError } = await client.from("documents").insert(documentsToInsert);

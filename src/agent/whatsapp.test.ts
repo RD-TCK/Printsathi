@@ -1,13 +1,34 @@
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   MAX_WHATSAPP_FILES_PER_LINK,
   WhatsAppAgentService,
   isSupportedWhatsAppPrintFile,
+  sortWhatsAppBatchAttachments,
   splitIntoWhatsAppChunks,
 } from "./whatsapp";
+import { loadConfig } from "./config";
+import { processAndCacheDocument } from "./local-doc-processor";
+
+vi.mock("./config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./config")>();
+  return {
+    ...actual,
+    loadConfig: vi.fn(() => actual.loadConfig()),
+  };
+});
+
+vi.mock("./local-doc-processor", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./local-doc-processor")>();
+  return {
+    ...actual,
+    processAndCacheDocument: vi.fn((...args: Parameters<typeof actual.processAndCacheDocument>) =>
+      actual.processAndCacheDocument(...args),
+    ),
+  };
+});
 import {
   buildWhatsAppBatchFailureReply,
   buildWhatsAppBatchSuccessReply,
@@ -388,6 +409,108 @@ describe("WhatsApp Agent Service", () => {
       expect(reply).toContain("*Order 2:* https://printiva.co.in/c/order-2\n2 files · 4 pages:");
       expect(reply).toContain("10. file_10.pdf (2 pages)");
       expect(reply).toContain("11. file_11.pdf (2 pages)");
+    });
+
+    it("sorts out-of-order concurrent downloads by timestamp/arrivalSeq across 12-file split batches", async () => {
+      const unordered = [
+        { filename: "file_12.pdf", msgTimestampSec: 1002, arrivalSeq: 12 },
+        { filename: "file_3.pdf", msgTimestampSec: 1000, arrivalSeq: 3 },
+        { filename: "file_1.pdf", msgTimestampSec: 1000, arrivalSeq: 1 },
+        { filename: "file_11.pdf", msgTimestampSec: 1001, arrivalSeq: 11 },
+        { filename: "file_2.pdf", msgTimestampSec: 1000, arrivalSeq: 2 },
+      ];
+      expect(sortWhatsAppBatchAttachments(unordered).map((d) => d.filename)).toEqual([
+        "file_1.pdf",
+        "file_2.pdf",
+        "file_3.pdf",
+        "file_11.pdf",
+        "file_12.pdf",
+      ]);
+
+      const testDir = path.join(os.tmpdir(), "wa_test_order_" + Date.now());
+      fs.mkdirSync(testDir, { recursive: true });
+      const service = new WhatsAppAgentService(testDir);
+
+      vi.mocked(loadConfig).mockReturnValue({
+        agentToken: "tok_test",
+        serverUrl: "https://printiva.test",
+        shopName: "Campus Print",
+      } as ReturnType<typeof loadConfig>);
+
+      vi.mocked(processAndCacheDocument).mockImplementation(async (_buf, filename) => ({
+        id: `doc_${filename}`,
+        filename,
+        pageCount: 1,
+        sizeBytes: 100,
+        cachedPdfPath: path.join(testDir, `${filename}.pdf`),
+      }));
+
+      const registeredChunks: string[][] = [];
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body || "{}")) as {
+          documents?: Array<{ id: string; filename: string; pageCount: number }>;
+        };
+        const docs = (parsed.documents || []).map((d) => ({
+          id: d.id,
+          filename: d.filename,
+          pageCount: d.pageCount,
+          hasPreview: true,
+        }));
+        registeredChunks.push(docs.map((d) => d.filename));
+        const chunkIdx = registeredChunks.length;
+        return new Response(
+          JSON.stringify({
+            orderId: `order_${chunkIdx}`,
+            configUrl: `https://printiva.test/c/order-${chunkIdx}`,
+            documents: docs,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      try {
+        // Simulate 12 attachments whose async media downloads finished out of order
+        const attachments = Array.from({ length: 12 }, (_, idx) => {
+          const num = idx + 1;
+          return {
+            msg: {} as never,
+            mediaBuffer: Buffer.from(`pdf-${num}`),
+            filename: `file_${num}.pdf`,
+            mimetype: "application/pdf",
+            msgTimestampSec: 1700000000 + Math.floor(idx / 4),
+            arrivalSeq: num,
+          };
+        }).reverse();
+
+        await (
+          service as unknown as { executeBatchUploadInternal(batch: unknown): Promise<void> }
+        ).executeBatchUploadInternal({
+          senderPhone: "919876543210",
+          senderName: "Rohan",
+          remoteJid: "919876543210@s.whatsapp.net",
+          attachments,
+          lastMessage: {} as never,
+          firstQueuedAt: Date.now(),
+        });
+
+        expect(registeredChunks).toHaveLength(2);
+        expect(registeredChunks[0]).toEqual(
+          Array.from({ length: 10 }, (_, i) => `file_${i + 1}.pdf`),
+        );
+        expect(registeredChunks[1]).toEqual(["file_11.pdf", "file_12.pdf"]);
+      } finally {
+        globalThis.fetch = originalFetch;
+        const actualConfig = await vi.importActual<typeof import("./config")>("./config");
+        const actualProc = await vi.importActual<typeof import("./local-doc-processor")>(
+          "./local-doc-processor",
+        );
+        vi.mocked(loadConfig).mockImplementation(() => actualConfig.loadConfig());
+        vi.mocked(processAndCacheDocument).mockImplementation((...args) =>
+          actualProc.processAndCacheDocument(...args),
+        );
+        if (fs.existsSync(testDir)) fs.rmSync(testDir, { recursive: true, force: true });
+      }
     });
   });
 });

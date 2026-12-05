@@ -441,6 +441,50 @@ export class AgentApiClient {
     throw new Error(data.error || `Completion failed with HTTP ${response.status}`);
   }
 
+  async editCounterOrder(payload: {
+    orderId: string;
+    previewOnly?: boolean;
+    documents: Array<{
+      documentId: string;
+      ranges: Array<{
+        startPage: number;
+        endPage: number;
+        colorMode: "black_and_white" | "color";
+        paperSize: "a4" | "a3" | "letter" | "legal";
+        sideMode: "single_sided" | "double_sided";
+        copies: number;
+      }>;
+    }>;
+  }): Promise<{
+    success: boolean;
+    preview?: boolean;
+    orderId: string;
+    tokenNumber: number | null;
+    totalAmount: number;
+    totalPages: number;
+    colorPages: number;
+    blackAndWhitePages: number;
+    replacedJobIds?: string[];
+  }> {
+    if (!this.token) {
+      throw new Error("Agent is not authenticated.");
+    }
+
+    const url = `${this.serverUrl}/api/shop/counter-order/configure`;
+    const response = await this.fetchWithTimeout(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(payload),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && data.success) {
+      return data;
+    }
+
+    throw new Error(data.error || `Configuration update failed with HTTP ${response.status}`);
+  }
+
   async reportPrecacheComplete(documentId: string, orderId: string): Promise<void> {
     if (!this.token) return;
     try {

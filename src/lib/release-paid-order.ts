@@ -6,11 +6,16 @@ export interface ReleasePaidOrderOptions {
   forceRequeueFailed?: boolean;
 }
 
+export interface ReleasePaidOrderResult {
+  tokenNumber: number | null;
+  status: string;
+}
+
 export async function releasePaidOrder(
   client: SupabaseClient,
   orderId: string,
   options: ReleasePaidOrderOptions = {},
-) {
+): Promise<ReleasePaidOrderResult> {
   const { data: jobs, error: jobsFetchError } = await client
     .from("print_jobs")
     .select("id, status, duplex_step, print_job_pages(side_mode)")
@@ -27,15 +32,53 @@ export async function releasePaidOrder(
       (p: { side_mode?: string }) => p.side_mode === "double_sided",
     ),
   );
+  const nextOrderStatus = isDouble ? "partially_printed" : "paid";
+
+  // Ensure every paid order also receives a sequential shop token_number (idempotent across verify/webhook races)
+  let assignedToken: number | null = null;
+  let existingOrderToken: number | null = null;
+  const ordersTable = client.from("orders") as unknown as {
+    select?: (cols: string) => {
+      eq: (col: string, val: string) => {
+        maybeSingle: () => Promise<{ data: { shop_id?: string; token_number?: number | null } | null }>;
+      };
+    };
+  };
+  if (typeof ordersTable?.select === "function") {
+    const { data: orderRow } = await ordersTable
+      .select("shop_id, token_number")
+      .eq("id", orderId)
+      .maybeSingle();
+    if (typeof orderRow?.token_number === "number" && orderRow.token_number > 0) {
+      existingOrderToken = orderRow.token_number;
+      assignedToken = orderRow.token_number;
+    } else if (orderRow?.shop_id && typeof client.rpc === "function") {
+      try {
+        const { data: tokenData } = await client
+          .rpc("generate_counter_token", { p_shop_id: orderRow.shop_id })
+          .single();
+        if (typeof tokenData === "number" && tokenData > 0) {
+          assignedToken = tokenData;
+        }
+      } catch {
+        // Non-fatal: never block releasing a paid print job if token RPC fails
+      }
+    }
+  }
 
   // Never reset jobs that are already queued, claimed, printing, print_submitted, completed, or cancelled.
   const releasableStatuses = options.forceRequeueFailed
     ? ["draft", "awaiting_payment", "failed"]
     : ["draft", "awaiting_payment"];
 
+  const orderUpdatePayload: Record<string, unknown> = { status: nextOrderStatus };
+  if (assignedToken && !existingOrderToken) {
+    orderUpdatePayload.token_number = assignedToken;
+  }
+
   const orderUpdatePromise = client
     .from("orders")
-    .update({ status: isDouble ? "partially_printed" : "paid" })
+    .update(orderUpdatePayload)
     .eq("id", orderId)
     .in("status", ["draft", "awaiting_payment"]);
 
@@ -69,4 +112,15 @@ export async function releasePaidOrder(
   if (results.some((result) => result.error)) {
     throw new Error("Payment verified, but print queue update failed. Retry verification; do not pay again.");
   }
+
+  // If order status had already moved past awaiting_payment concurrently without a token_number, fill it once idempotently
+  if (assignedToken && !existingOrderToken) {
+    try {
+      await client.from("orders").update({ token_number: assignedToken }).eq("id", orderId).is("token_number", null);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return { tokenNumber: assignedToken, status: nextOrderStatus };
 }
