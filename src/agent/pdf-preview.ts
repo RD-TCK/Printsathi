@@ -346,6 +346,14 @@ export async function renderPdfPage(
 
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const pdfjs = require("pdfjs-dist/legacy/build/pdf.js");
+    if (!(globalThis as Record<string, unknown>).pdfjsWorker) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        (globalThis as Record<string, unknown>).pdfjsWorker = require("pdfjs-dist/legacy/build/pdf.worker.js");
+      } catch {
+        // Fallback to workerSrc
+      }
+    }
     const fontDir = getStandardFontDataUrl();
     const cMapUrl = getCMapUrl();
     const canvasFactory = createNapiCanvasFactory(napiCanvas);
@@ -358,6 +366,7 @@ export async function renderPdfPage(
       cMapPacked: true,
       CMapReaderFactory: ResilientCMapReaderFactory,
       disableFontFace: true,
+      verbosity: 0,
       canvasFactory,
     });
 

@@ -2363,6 +2363,125 @@ export function resolveFullscreenPreviewUrl(params: {
   return getOptimizedPreviewUrl(`${pathPart}?${searchParams.toString()}`, width);
 }
 
+type BrowserPdfLib = {
+  GlobalWorkerOptions: { workerSrc: string };
+  getDocument: (src: { data: Uint8Array; verbosity?: number }) => {
+    promise: Promise<{
+      numPages: number;
+      getPage: (pageNumber: number) => Promise<{
+        getViewport: (opts: { scale: number }) => { width: number; height: number };
+        render: (opts: {
+          canvasContext: CanvasRenderingContext2D;
+          viewport: { width: number; height: number };
+        }) => { promise: Promise<void> };
+      }>;
+      destroy?: () => Promise<void>;
+    }>;
+    destroy?: () => Promise<void>;
+  };
+};
+
+let browserPdfLibPromise: Promise<BrowserPdfLib | null> | null = null;
+const browserPdfPageDataCache = new Map<string, string>();
+const MAX_BROWSER_PDF_PREVIEW_CACHE = 40;
+
+function isLocalPdfFile(file?: File | null): file is File {
+  if (!file) return false;
+  return file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+}
+
+function getBrowserPdfLib(): Promise<BrowserPdfLib | null> {
+  if (typeof window === "undefined") return Promise.resolve(null);
+  const w = window as unknown as Record<string, unknown>;
+  const existing = (w.pdfjsLib || w["pdfjs-dist/build/pdf"]) as BrowserPdfLib | undefined;
+  if (existing?.getDocument) {
+    existing.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.js";
+    return Promise.resolve(existing);
+  }
+  if (browserPdfLibPromise) return browserPdfLibPromise;
+
+  browserPdfLibPromise = new Promise<BrowserPdfLib | null>((resolve) => {
+    const script = document.createElement("script");
+    script.src = "/vendor/pdfjs/pdf.min.js";
+    script.async = true;
+    script.onload = () => {
+      const loaded = (w.pdfjsLib || w["pdfjs-dist/build/pdf"]) as BrowserPdfLib | undefined;
+      if (loaded?.getDocument) {
+        loaded.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.js";
+        resolve(loaded);
+      } else {
+        browserPdfLibPromise = null;
+        resolve(null);
+      }
+    };
+    script.onerror = () => {
+      browserPdfLibPromise = null;
+      resolve(null);
+    };
+    document.head.appendChild(script);
+  });
+  return browserPdfLibPromise;
+}
+
+async function renderBrowserPdfPageDataUrl(
+  file: File,
+  docKey: string,
+  pageNum: number,
+  targetWidth = 800,
+): Promise<string | null> {
+  if (typeof document === "undefined") return null;
+  const safePage = Math.max(1, Math.floor(pageNum));
+  const cacheKey = `${docKey}:${safePage}:${targetWidth}`;
+  const cached = browserPdfPageDataCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const pdfjsLib = await getBrowserPdfLib();
+    if (!pdfjsLib) return null;
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const loadingTask = pdfjsLib.getDocument({ data: bytes, verbosity: 0 });
+    let pdfDoc: Awaited<typeof loadingTask.promise> | null = null;
+    try {
+      pdfDoc = await loadingTask.promise;
+      if (!pdfDoc || pdfDoc.numPages < 1) return null;
+      const clampedPage = Math.min(safePage, pdfDoc.numPages);
+      const page = await pdfDoc.getPage(clampedPage);
+      const v1 = page.getViewport({ scale: 1 });
+      const scale = Math.min(2.2, Math.max(0.7, targetWidth / Math.max(1, v1.width)));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.86);
+      canvas.width = 0;
+      canvas.height = 0;
+
+      if (browserPdfPageDataCache.has(cacheKey)) browserPdfPageDataCache.delete(cacheKey);
+      browserPdfPageDataCache.set(cacheKey, dataUrl);
+      while (browserPdfPageDataCache.size > MAX_BROWSER_PDF_PREVIEW_CACHE) {
+        const oldest = browserPdfPageDataCache.keys().next().value;
+        if (!oldest) break;
+        browserPdfPageDataCache.delete(oldest);
+      }
+      return dataUrl;
+    } finally {
+      await pdfDoc?.destroy?.().catch(() => {});
+      await loadingTask?.destroy?.().catch(() => {});
+    }
+  } catch {
+    return null;
+  }
+}
+
 function LazyPreviewImage(props: {
   src?: string;
   alt: string;
@@ -2505,6 +2624,32 @@ function LargeSheetPreviewCarousel({
   const cardRefs = useRef<(HTMLDivElement | null)[]>([]);
   const isScrollingByCode = useRef(false);
   const scrollTimer = useRef<NodeJS.Timeout | null>(null);
+  const [clientPdfPreviews, setClientPdfPreviews] = useState<Record<string, string>>({});
+
+  // Render exact selected page locally from originalFile when customer uploads a multi-page PDF directly
+  useEffect(() => {
+    const activeDoc = documents[activeDocument];
+    if (!activeDoc) return;
+    const docIsImage =
+      isRealImageDoc(activeDoc) ||
+      Boolean(activeDoc.isCombinedSheet || activeDoc.filename?.startsWith("multi-photo-sheet-"));
+    if (docIsImage || !isLocalPdfFile(activeDoc.originalFile)) return;
+
+    const targetPage = Math.max(1, Math.min(activeDoc.pageCount || 1, Number(activeDoc.ranges[0]?.startPage) || 1));
+    const docKey = activeDoc.id || `idx-${activeDocument}`;
+    const cacheKey = `${docKey}:${targetPage}:800`;
+    if (clientPdfPreviews[cacheKey]) return;
+
+    let cancelled = false;
+    void renderBrowserPdfPageDataUrl(activeDoc.originalFile, docKey, targetPage, 800).then((dataUrl) => {
+      if (!cancelled && dataUrl) {
+        setClientPdfPreviews((prev) => (prev[cacheKey] ? prev : { ...prev, [cacheKey]: dataUrl }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDocument, documents, clientPdfPreviews]);
 
   // Sync scroll position to active document when activeDocument changes
   useEffect(() => {
@@ -2584,6 +2729,8 @@ function LargeSheetPreviewCarousel({
             accessToken,
             width: 800,
           });
+          const localClientKey = `${doc.id || `idx-${idx}`}:${activePreviewPage}:800`;
+          const effectiveThumbSrc = (!docIsImage && clientPdfPreviews[localClientKey]) || thumbUrl;
 
           return (
             <div
@@ -2641,7 +2788,7 @@ function LargeSheetPreviewCarousel({
               {/* Document Sheet Display */}
               <div className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-xl bg-slate-50/50">
                 <LazyPreviewImage
-                  src={thumbUrl}
+                  src={effectiveThumbSrc}
                   alt={`Preview of ${doc.filename}`}
                   isImage={doc.isImage}
                   className={cn(
@@ -2824,6 +2971,32 @@ function ConfigureAndCropStep({
   const hasAnyImages = uncombinedImageDocuments.length >= 1;
   const isImageDoc = isRealImageDoc(current);
   const isCurrentCombinedSheet = Boolean(current.isCombinedSheet || current.filename.startsWith("multi-photo-sheet-"));
+
+  const [fullscreenClientPreviews, setFullscreenClientPreviews] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!fullscreenTarget) return;
+    const targetDoc = documents[fullscreenTarget.docIndex] || current;
+    if (!targetDoc) return;
+    const docIsImage =
+      isRealImageDoc(targetDoc) ||
+      Boolean(targetDoc.isCombinedSheet || targetDoc.filename?.startsWith("multi-photo-sheet-"));
+    if (docIsImage || !isLocalPdfFile(targetDoc.originalFile)) return;
+
+    const docKey = targetDoc.id || `idx-${fullscreenTarget.docIndex}`;
+    const cacheKey = `${docKey}:${fullscreenTarget.pageNum}:1400`;
+    if (fullscreenClientPreviews[cacheKey]) return;
+
+    let cancelled = false;
+    void renderBrowserPdfPageDataUrl(targetDoc.originalFile, docKey, fullscreenTarget.pageNum, 1400).then((dataUrl) => {
+      if (!cancelled && dataUrl) {
+        setFullscreenClientPreviews((prev) => (prev[cacheKey] ? prev : { ...prev, [cacheKey]: dataUrl }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fullscreenTarget, documents, current, fullscreenClientPreviews]);
 
   const closeFullscreenPreview = useCallback(() => {
     setFullscreenTarget(null);
@@ -3798,6 +3971,9 @@ function ConfigureAndCropStep({
             orderId,
             accessToken,
           });
+          const fullscreenLocalKey = `${targetDoc.id || `idx-${fullscreenTarget.docIndex}`}:${fullscreenTarget.pageNum}:1400`;
+          const effectiveFullscreenSrc =
+            (!targetIsImage && fullscreenClientPreviews[fullscreenLocalKey]) || fullscreenPreviewSrc;
           const config = targetIncludedMap.get(fullscreenTarget.pageNum);
           const isColor = config?.colorMode === "color";
           const isDuplex = config?.sideMode === "double_sided";
@@ -3833,9 +4009,9 @@ function ConfigureAndCropStep({
 
               <div className="relative flex flex-1 items-center justify-center overflow-auto p-4 select-none bg-slate-100/90">
                 <div className="relative flex max-h-[80vh] w-auto max-w-[90vw] items-center justify-center rounded-2xl bg-white p-2 shadow-2xl border border-slate-800/10">
-                  {fullscreenPreviewSrc ? (
+                  {effectiveFullscreenSrc ? (
                     <LazyPreviewImage
-                      src={fullscreenPreviewSrc}
+                      src={effectiveFullscreenSrc}
                       alt={`Page ${fullscreenTarget.pageNum}`}
                       isImage={targetIsImage}
                       className="max-h-[75vh] w-auto max-w-full object-contain rounded-lg"
