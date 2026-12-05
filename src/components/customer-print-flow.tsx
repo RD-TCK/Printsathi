@@ -2330,6 +2330,39 @@ function getOptimizedPreviewUrl(url?: string, width = 360) {
   return url;
 }
 
+/** Resolves the preview image URL, preserving page-1/image paths and passing `page` for PDF pages > 1. */
+export function resolveFullscreenPreviewUrl(params: {
+  documentId?: string | null;
+  previewUrl?: string | null;
+  pageNum: number;
+  isImage: boolean;
+  orderId?: string | null;
+  accessToken?: string | null;
+  width?: number;
+}): string {
+  const { documentId, previewUrl, pageNum, isImage, orderId, accessToken, width = 1400 } = params;
+  const fallbackApiUrl =
+    documentId && orderId && accessToken
+      ? `/api/customer/document-preview?documentId=${encodeURIComponent(documentId)}&orderId=${encodeURIComponent(orderId)}&token=${encodeURIComponent(accessToken)}`
+      : "";
+  const baseUrl = previewUrl || fallbackApiUrl;
+  if (!baseUrl) return "";
+
+  if (isImage || pageNum <= 1) {
+    return getOptimizedPreviewUrl(baseUrl, width);
+  }
+
+  const isDocPreviewApi =
+    baseUrl.startsWith("/api/customer/document-preview") || baseUrl.includes("/document-preview?");
+  const pagedBaseUrl = isDocPreviewApi ? baseUrl : fallbackApiUrl;
+  if (!pagedBaseUrl) return "";
+
+  const [pathPart, queryPart = ""] = pagedBaseUrl.split("?");
+  const searchParams = new URLSearchParams(queryPart);
+  searchParams.set("page", String(Math.max(1, Math.floor(pageNum))));
+  return getOptimizedPreviewUrl(`${pathPart}?${searchParams.toString()}`, width);
+}
+
 function LazyPreviewImage(props: {
   src?: string;
   alt: string;
@@ -2402,7 +2435,8 @@ function LazyPreviewImageInner({
     setIsLoaded(true);
     const img = e.currentTarget;
     // Detect if this image received the temporary placeholder SVG (viewBox 0 0 480 600)
-    if (isImage && pollCountRef.current < 5) {
+    const isPreviewApi = Boolean(src && src.includes("/document-preview"));
+    if ((isImage || isPreviewApi) && pollCountRef.current < 5) {
       if (img.naturalWidth === 480 && img.naturalHeight === 600) {
         pollCountRef.current += 1;
         setTimeout(() => {
@@ -2530,12 +2564,26 @@ function LargeSheetPreviewCarousel({
         {documents.map((doc, idx) => {
           const isActive = activeDocument === idx;
           const isColor = doc.ranges[0]?.colorMode === "color";
+          const docIsImage =
+            isRealImageDoc(doc) ||
+            Boolean(doc.isCombinedSheet || doc.filename?.startsWith("multi-photo-sheet-"));
+          const activePreviewPage = docIsImage
+            ? 1
+            : Math.max(1, Math.min(doc.pageCount || 1, Number(doc.ranges[0]?.startPage) || 1));
           const docPreviewUrl =
             doc.previewUrl ||
             (orderId && accessToken
               ? `/api/customer/document-preview?documentId=${doc.id}&orderId=${orderId}&token=${accessToken}`
               : "");
-          const thumbUrl = getOptimizedPreviewUrl(docPreviewUrl, 800);
+          const thumbUrl = resolveFullscreenPreviewUrl({
+            documentId: doc.id,
+            previewUrl: docPreviewUrl,
+            pageNum: activePreviewPage,
+            isImage: docIsImage,
+            orderId,
+            accessToken,
+            width: 800,
+          });
 
           return (
             <div
@@ -2545,7 +2593,7 @@ function LargeSheetPreviewCarousel({
               }}
               onClick={() => {
                 if (isActive) {
-                  onOpenFullscreen(idx, 1);
+                  onOpenFullscreen(idx, activePreviewPage);
                 } else {
                   setActiveDocument(idx);
                 }
@@ -2617,7 +2665,10 @@ function LargeSheetPreviewCarousel({
                 {/* Subtle zoom hint overlay */}
                 <div className="pointer-events-none absolute bottom-2 inset-x-2 flex items-center justify-center">
                   <span className="rounded-full bg-slate-900/70 text-white px-2.5 py-0.5 text-[9px] font-semibold shadow-xs flex items-center gap-1 backdrop-blur-xs opacity-75 group-hover:opacity-100 transition-opacity">
-                    <ZoomIn className="size-2.5" /> Tap to zoom
+                    <ZoomIn className="size-2.5" />
+                    {!docIsImage && doc.pageCount > 1 && activePreviewPage > 1
+                      ? `Page ${activePreviewPage} · Tap to zoom`
+                      : "Tap to zoom"}
                   </span>
                 </div>
               </div>
@@ -3739,6 +3790,14 @@ function ConfigureAndCropStep({
           const targetIsImage =
             isRealImageDoc(targetDoc) ||
             Boolean(targetDoc?.isCombinedSheet || targetDoc?.filename?.startsWith("multi-photo-sheet-"));
+          const fullscreenPreviewSrc = resolveFullscreenPreviewUrl({
+            documentId: targetDoc.id,
+            previewUrl: targetDocPreviewUrl,
+            pageNum: fullscreenTarget.pageNum,
+            isImage: targetIsImage,
+            orderId,
+            accessToken,
+          });
           const config = targetIncludedMap.get(fullscreenTarget.pageNum);
           const isColor = config?.colorMode === "color";
           const isDuplex = config?.sideMode === "double_sided";
@@ -3774,13 +3833,22 @@ function ConfigureAndCropStep({
 
               <div className="relative flex flex-1 items-center justify-center overflow-auto p-4 select-none bg-slate-100/90">
                 <div className="relative flex max-h-[80vh] w-auto max-w-[90vw] items-center justify-center rounded-2xl bg-white p-2 shadow-2xl border border-slate-800/10">
-                  {targetDocPreviewUrl && (fullscreenTarget.pageNum === 1 || targetTotalPages === 1 || targetIsImage) ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={getOptimizedPreviewUrl(targetDocPreviewUrl, 1400)}
+                  {fullscreenPreviewSrc ? (
+                    <LazyPreviewImage
+                      src={fullscreenPreviewSrc}
                       alt={`Page ${fullscreenTarget.pageNum}`}
+                      isImage={targetIsImage}
                       className="max-h-[75vh] w-auto max-w-full object-contain rounded-lg"
                       style={isColor ? undefined : { filter: "grayscale(100%) contrast(1.1) brightness(0.96)" }}
+                      fallback={
+                        <div className="flex flex-col items-center justify-center p-12 text-center text-slate-400 space-y-2">
+                          <FileText className="size-16 text-slate-300" />
+                          <p className="text-sm font-bold text-slate-700">Page {fullscreenTarget.pageNum}</p>
+                          <p className="text-xs text-slate-400">
+                            {isColor ? "Full Color" : "Black & White"} · {isDuplex ? "2-Sided" : "1-Sided"}
+                          </p>
+                        </div>
+                      }
                     />
                   ) : (
                     <div className="flex flex-col items-center justify-center p-12 text-center text-slate-400 space-y-2">

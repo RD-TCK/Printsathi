@@ -16,6 +16,7 @@ export async function POST(request: Request) {
     orderId?: string;
     documentId?: string;
     previewBase64?: string;
+    pageNum?: number;
   };
 
   try {
@@ -24,10 +25,14 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
   }
 
-  const { orderId, documentId, previewBase64 } = body;
+  const { orderId, documentId, previewBase64, pageNum: rawPageNum } = body;
   if (!orderId || !documentId || !previewBase64) {
     return NextResponse.json({ error: "orderId, documentId and previewBase64 are required." }, { status: 400 });
   }
+  const pageNum =
+    typeof rawPageNum === "number" && Number.isFinite(rawPageNum)
+      ? Math.max(1, Math.min(2000, Math.floor(rawPageNum)))
+      : 1;
 
   const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!uuidPattern.test(orderId) || !uuidPattern.test(documentId)) {
@@ -84,7 +89,10 @@ export async function POST(request: Request) {
     uploadBuffer = rawBuffer;
   }
 
-  const previewStoragePath = `shops/${shop.id}/orders/${orderId}/documents/${documentId}/preview.jpg`;
+  const previewStoragePath =
+    pageNum === 1
+      ? `shops/${shop.id}/orders/${orderId}/documents/${documentId}/preview.jpg`
+      : `shops/${shop.id}/orders/${orderId}/documents/${documentId}/preview_p${pageNum}.jpg`;
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= 4; attempt++) {
@@ -96,8 +104,18 @@ export async function POST(request: Request) {
       });
 
     if (!uploadErr) {
-      console.log(`[preview-image] Stored preview for document ${documentId} (${uploadBuffer.length} bytes)`);
-      return NextResponse.json({ success: true, path: previewStoragePath });
+      if (pageNum === 1) {
+        const previewV2Path = `shops/${shop.id}/orders/${orderId}/documents/${documentId}/preview_v2.jpg`;
+        void client.storage
+          .from("print-documents")
+          .upload(previewV2Path, uploadBuffer, {
+            contentType: uploadContentType,
+            upsert: true,
+          })
+          .catch(() => {});
+      }
+      console.log(`[preview-image] Stored page ${pageNum} preview for document ${documentId} (${uploadBuffer.length} bytes)`);
+      return NextResponse.json({ success: true, path: previewStoragePath, pageNum });
     }
     lastError = uploadErr;
     if (attempt < 4) {

@@ -22,6 +22,7 @@ import QRCode from "qrcode";
 import { loadConfig, getConfigDirectory } from "./config";
 import { logger } from "./logger";
 import { processAndCacheDocument, type ProcessedLocalDocument } from "./local-doc-processor";
+import { renderPdfPage } from "./pdf-preview";
 import {
   buildWhatsAppBatchFailureReply,
   buildWhatsAppBatchSuccessReply,
@@ -1294,7 +1295,7 @@ export class WhatsAppAgentService {
               );
 
               // Double-check previews: if any document did not get its preview uploaded in register-local,
-              // asynchronously push the preview thumbnail directly to ensure the mobile customer sees it immediately.
+              // asynchronously push page 1 + subsequent page previews directly so mobile customers see real pages (not SVG).
               for (const sDoc of successfulDocs) {
                 const regDoc = (regData.documents || []).find(
                   (d: { id: string; hasPreview?: boolean }) => d.id === sDoc.id,
@@ -1310,11 +1311,49 @@ export class WhatsAppAgentService {
                       orderId: regData.orderId,
                       documentId: sDoc.id,
                       previewBase64: sDoc.previewBase64,
+                      pageNum: 1,
                     }),
                   }).catch((err) => {
                     logger.debug(`Background preview-image upload fallback failed for ${sDoc.id}:`, { error: err });
                   });
                 }
+              }
+
+              // Background upload pages 2..8 for multi-page WhatsApp local:// PDFs sequentially (low CPU/RAM)
+              const multiPageDocs = successfulDocs.filter(
+                (d) => d.pageCount > 1 && d.cachedPdfPath && fs.existsSync(d.cachedPdfPath),
+              );
+              if (multiPageDocs.length > 0 && regData.orderId && config.agentToken) {
+                const targetOrderId = String(regData.orderId);
+                const token = config.agentToken;
+                void (async () => {
+                  for (const mDoc of multiPageDocs) {
+                    try {
+                      const pdfBuf = await fs.promises.readFile(mDoc.cachedPdfPath);
+                      const maxPreviewPages = Math.min(8, mDoc.pageCount);
+                      for (let pg = 2; pg <= maxPreviewPages; pg++) {
+                        const rendered = await renderPdfPage(pdfBuf, pg, 800);
+                        if (!rendered?.buffer) continue;
+                        const b64 = `data:${rendered.mimeType || "image/jpeg"};base64,${rendered.buffer.toString("base64")}`;
+                        await fetch(`${serverUrl}/api/agent/whatsapp-upload/preview-image`, {
+                          method: "POST",
+                          headers: {
+                            "x-agent-token": token,
+                            "Content-Type": "application/json",
+                          },
+                          body: JSON.stringify({
+                            orderId: targetOrderId,
+                            documentId: mDoc.id,
+                            previewBase64: b64,
+                            pageNum: pg,
+                          }),
+                        }).catch(() => {});
+                      }
+                    } catch {
+                      // Non-fatal background multi-page preview upload
+                    }
+                  }
+                })();
               }
             } else {
               logger.warn(`register-local returned HTTP ${registerRes.status}, falling back to cloud upload...`);

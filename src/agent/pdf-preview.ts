@@ -330,13 +330,15 @@ function createNapiCanvasFactory(napiCanvas: any) {
 }
 
 /**
- * Renders the first page of ANY PDF buffer (text, fonts, vectors, Word docs, photos)
+ * Renders a specific 1-based page of a PDF buffer (text, fonts, vectors, Word docs, photos)
  * into a high-quality JPEG image buffer.
  */
-export async function renderPdfFirstPage(
+export async function renderPdfPage(
   pdfBuffer: Buffer,
+  pageNumber = 1,
   targetWidth = 800,
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const requestedPage = Math.max(1, Math.floor(Number.isFinite(pageNumber) ? pageNumber : 1));
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const napiCanvas = require("@napi-rs/canvas");
@@ -371,7 +373,8 @@ export async function renderPdfFirstPage(
       pdfDoc = await loadingTask.promise;
       if (!pdfDoc || pdfDoc.numPages < 1) return null;
 
-      const page = await pdfDoc.getPage(1);
+      const safePage = Math.min(requestedPage, pdfDoc.numPages);
+      const page = await pdfDoc.getPage(safePage);
       const initialViewport = page.getViewport({ scale: 1.0 });
       const scale = Math.min(2.5, Math.max(0.6, targetWidth / Math.max(1, initialViewport.width)));
       const viewport = page.getViewport({ scale });
@@ -396,22 +399,33 @@ export async function renderPdfFirstPage(
         await loadingTask?.destroy?.();
       } catch {}
     }
-  } catch (error) {
-    // Fallback: only extract embedded image if rasterization failed completely
-    // AND the image is large enough to represent a full page (not a tiny icon or logo)
-    try {
-      const fallback = await extractImageFromPdf(pdfBuffer);
-      const sharpFn = getSharp();
-      if (fallback?.buffer && sharpFn) {
-        const meta = await sharpFn(fallback.buffer).metadata();
-        if (meta.width && meta.height && meta.width >= 400 && meta.height >= 400) {
-          return fallback;
+  } catch {
+    if (requestedPage === 1) {
+      try {
+        const fallback = await extractImageFromPdf(pdfBuffer);
+        const sharpFn = getSharp();
+        if (fallback?.buffer && sharpFn) {
+          const meta = await sharpFn(fallback.buffer).metadata();
+          if (meta.width && meta.height && meta.width >= 400 && meta.height >= 400) {
+            return fallback;
+          }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     return null;
   }
+}
+
+/**
+ * Renders the first page of ANY PDF buffer (text, fonts, vectors, Word docs, photos)
+ * into a high-quality JPEG image buffer.
+ */
+export async function renderPdfFirstPage(
+  pdfBuffer: Buffer,
+  targetWidth = 800,
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  return await renderPdfPage(pdfBuffer, 1, targetWidth);
 }
 

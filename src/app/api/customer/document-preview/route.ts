@@ -150,7 +150,7 @@ export async function GET(request: Request) {
   // Fetch document storage path
   const { data: doc, error: docError } = await client
     .from("documents")
-    .select("storage_path, original_filename, mime_type, page_count")
+    .select("storage_path, normalized_storage_path, original_filename, mime_type, page_count")
     .eq("id", documentId)
     .eq("order_id", orderId)
     .maybeSingle();
@@ -169,7 +169,10 @@ export async function GET(request: Request) {
   // 1. First, check if cached page preview exists in storage
   const standardPreviewV2Path = `shops/${order.shop_id}/orders/${orderId}/documents/${documentId}/${cacheFilename}`;
   const legacyPreviewV2Path = doc.storage_path.replace(/source\.pdf$/, cacheFilename);
-  const previewV2Path = doc.storage_path.startsWith("local://") ? standardPreviewV2Path : legacyPreviewV2Path;
+  const previewV2Path =
+    doc.storage_path.startsWith("local://") || !doc.storage_path.endsWith("/source.pdf")
+      ? standardPreviewV2Path
+      : legacyPreviewV2Path;
 
   let { data: previewBlob } = await client.storage.from("print-documents").download(previewV2Path);
 
@@ -258,12 +261,7 @@ export async function GET(request: Request) {
     const headers = new Headers();
     headers.set("Content-Type", "image/svg+xml");
     headers.set("X-Printiva-Placeholder", "1");
-    headers.set(
-      "Cache-Control",
-      isImageDoc
-        ? "no-cache, no-store, max-age=0, must-revalidate"
-        : "private, max-age=60",
-    );
+    headers.set("Cache-Control", "no-cache, no-store, max-age=0, must-revalidate");
     headers.set("Access-Control-Allow-Origin", "*");
     headers.set("Content-Disposition", `inline; filename="${encodeURIComponent(doc.original_filename)}"`);
 
@@ -273,10 +271,11 @@ export async function GET(request: Request) {
     });
   }
 
-  // 2. Otherwise download the stored document file (source.pdf) from cloud
+  // 2. Otherwise download the stored document file (normalized PDF preferred over raw Office source) from cloud
+  const cloudDownloadPath = doc.normalized_storage_path || doc.storage_path;
   const { data: fileBlob, error: downloadError } = await client.storage
     .from("print-documents")
-    .download(doc.storage_path);
+    .download(cloudDownloadPath);
 
   if (downloadError || !fileBlob) {
     const svg = renderDocPlaceholderSvg({
@@ -286,7 +285,8 @@ export async function GET(request: Request) {
     });
     const headers = new Headers();
     headers.set("Content-Type", "image/svg+xml");
-    headers.set("Cache-Control", "private, max-age=300");
+    headers.set("X-Printiva-Placeholder", "1");
+    headers.set("Cache-Control", "no-cache, no-store, max-age=0, must-revalidate");
     headers.set("Access-Control-Allow-Origin", "*");
     return new NextResponse(svg, {
       status: 200,
@@ -303,7 +303,12 @@ export async function GET(request: Request) {
   // used object streams or compressed cross-reference tables that hide the raw image bytes),
   // fall back to rendering the PDF page via sharp so we always serve a real preview instead
   // of the SVG placeholder card.
-  if (isImageDoc || doc.mime_type === "application/pdf" || doc.storage_path.endsWith(".pdf")) {
+  if (
+    isImageDoc ||
+    doc.mime_type === "application/pdf" ||
+    cloudDownloadPath.endsWith(".pdf") ||
+    doc.storage_path.endsWith(".pdf")
+  ) {
     const rendered = await renderPdfPage(buffer, pageNum, targetWidth || 900);
     if (rendered?.buffer) {
       // Opportunistically cache preview_v2.jpg for instant subsequent requests
@@ -353,7 +358,8 @@ export async function GET(request: Request) {
   });
   const headers = new Headers();
   headers.set("Content-Type", "image/svg+xml");
-  headers.set("Cache-Control", "private, max-age=86400, stale-while-revalidate=604800");
+  headers.set("X-Printiva-Placeholder", "1");
+  headers.set("Cache-Control", "no-cache, no-store, max-age=0, must-revalidate");
   headers.set("Access-Control-Allow-Origin", "*");
   return new NextResponse(svg, {
     status: 200,
